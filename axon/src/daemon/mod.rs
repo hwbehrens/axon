@@ -26,7 +26,7 @@ use crate::ipc::{DaemonReply, IpcErrorCode, IpcServer, IpcServerConfig};
 use crate::message::{AgentId, Envelope};
 use crate::peer_directory::{
     OBSERVATION_STALE_TIMEOUT, ObservationId, ObservationSource, ObserveOutcome, PeerDirectory,
-    PeerObservation, PeerStore, PeerTrust,
+    PeerObservation, PeerStore,
 };
 use crate::request_broker::RequestBroker;
 use crate::transport::{ConnectionManager, InboundReceiver, PairRequest};
@@ -272,7 +272,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 }
             }
             _ = reconnect_interval.tick() => {
-                transport.maintain(&directory).await;
+                transport.maintain().await;
             }
             completed = tasks.join_next(), if !tasks.is_empty() => {
                 match completed {
@@ -368,9 +368,7 @@ async fn observe_and_publish(
     match outcome {
         ObserveOutcome::CandidateAdded | ObserveOutcome::CandidateRefreshed => {
             // Untrusted candidates share client queues; coalesce bursts (I13).
-            if let Some(peer) = directory.list().await.into_iter().find(|peer| {
-                peer.trust == PeerTrust::Candidate && peer.identity.agent_id() == &agent_id
-            }) {
+            if let Some(peer) = directory.get_candidate(&agent_id).await {
                 let candidate = (
                     peer.identity.agent_id().clone(),
                     peer.identity.public_key().to_string(),

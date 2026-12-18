@@ -92,7 +92,7 @@ async fn blackholed_endpoints_do_not_starve_a_live_configured_locator() {
     );
     let started = Instant::now();
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, message, Duration::from_secs(2))
+        .send_to(&agent_b, message, Duration::from_secs(2))
         .await
         .expect("live configured locator must be reached despite blackholes");
     assert!(
@@ -132,7 +132,7 @@ async fn exhausted_budget_preserves_the_first_error() {
     let started = Instant::now();
     let err = pair
         .transport_a
-        .send_to(&pair.directory_a, &agent_c, request, Duration::from_secs(2))
+        .send_to(&agent_c, request, Duration::from_secs(2))
         .await
         .expect_err("blackholed dial must fail");
     assert!(
@@ -188,7 +188,7 @@ async fn message_dial_timeout_keeps_the_timeout_classification() {
     );
     let err = pair
         .transport_a
-        .send_to(&pair.directory_a, &agent_c, message, Duration::from_secs(2))
+        .send_to(&agent_c, message, Duration::from_secs(2))
         .await
         .expect_err("blackholed dial must fail");
     assert!(

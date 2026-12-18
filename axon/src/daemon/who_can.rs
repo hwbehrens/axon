@@ -165,7 +165,7 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
     );
     match ctx
         .transport
-        .send_to_with_instance(&ctx.directory, agent_id, envelope, WHO_CAN_PULL_TIMEOUT)
+        .send_to_with_instance(agent_id, envelope, WHO_CAN_PULL_TIMEOUT)
         .await
     {
         Ok((Some(response), responding_id)) => match response.kind {

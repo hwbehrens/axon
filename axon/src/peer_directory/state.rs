@@ -165,6 +165,10 @@ impl DirectoryState {
         )
     }
 
+    pub(super) fn candidate_view(&self, agent_id: &AgentId) -> Option<PeerView> {
+        self.candidates.get(agent_id).map(candidate_to_view)
+    }
+
     pub(super) fn views(&self) -> Vec<PeerView> {
         let enrolled = self.enrolled.values().map(|peer| PeerView {
             identity: peer.identity.clone(),
@@ -173,14 +177,18 @@ impl DirectoryState {
             observed_endpoints: live_endpoints(&peer.observations),
             display_name: latest_display_name(&peer.observations),
         });
-        let candidates = self.candidates.values().map(|peer| PeerView {
-            identity: peer.identity.clone(),
-            trust: PeerTrust::Candidate,
-            configured_locators: Vec::new(),
-            observed_endpoints: live_endpoints(&peer.observations),
-            display_name: latest_display_name(&peer.observations),
-        });
+        let candidates = self.candidates.values().map(candidate_to_view);
         enrolled.chain(candidates).collect()
+    }
+}
+
+fn candidate_to_view(peer: &CandidatePeer) -> PeerView {
+    PeerView {
+        identity: peer.identity.clone(),
+        trust: PeerTrust::Candidate,
+        configured_locators: Vec::new(),
+        observed_endpoints: live_endpoints(&peer.observations),
+        display_name: latest_display_name(&peer.observations),
     }
 }
 

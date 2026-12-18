@@ -277,7 +277,7 @@ async fn stalled_handshake_does_not_block_later_inbound_connections() {
         json!({"probe": true}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, message, Duration::from_secs(5))
+        .send_to(&agent_b, message, Duration::from_secs(5))
         .await
         .expect("later handshake must not be blocked by the stalled one");
 

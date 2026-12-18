@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use tokio_util::sync::CancellationToken;
 
 use crate::message::AgentId;
-use crate::peer_directory::{DialTarget, PeerDirectory};
+use crate::peer_directory::DialTarget;
 
 use super::super::DIAL_TIMEOUT;
 use super::super::DialPeer;
@@ -38,7 +38,6 @@ impl ConnectionManager {
 
     pub(super) async fn connect_peer(
         &self,
-        directory: &PeerDirectory,
         peer: &AgentId,
         deadline: Instant,
     ) -> Result<(ConnectionId, quinn::Connection), SendError> {
@@ -52,7 +51,7 @@ impl ConnectionManager {
         // request past its `timeout_secs` deadline.
         let targets = tokio::time::timeout(
             super::super::connection::remaining_budget(deadline, "peer lookup")?,
-            directory.dial_targets(peer),
+            self.directory.dial_targets(peer),
         )
         .await
         .map_err(|_| {

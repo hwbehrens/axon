@@ -279,6 +279,10 @@ impl PeerDirectory {
         targets
     }
 
+    pub async fn get_candidate(&self, agent_id: &AgentId) -> Option<PeerView> {
+        self.state.read().await.candidate_view(agent_id)
+    }
+
     pub async fn list(&self) -> Vec<PeerView> {
         self.state.read().await.views()
     }

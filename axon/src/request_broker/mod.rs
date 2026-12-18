@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,14 +9,13 @@ use uuid::Uuid;
 use crate::manifest::Manifest;
 use crate::message::{AgentId, Envelope, MessageKind};
 
+mod completed_cache;
 mod describe;
 mod reply_admission;
 
+use completed_cache::CompletedCache;
+
 pub const MAX_PENDING_REQUESTS: usize = 1024;
-/// Completed-request responses are cached so transport-level retries can be
-/// answered without re-executing application side effects.
-const MAX_COMPLETED_CACHE_ENTRIES: usize = 256;
-const MAX_COMPLETED_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct RequestDelivery {
@@ -36,7 +35,7 @@ pub struct RequestDelivery {
 /// by `(peer, uuid)` so one peer's cached outcome can never be replayed to
 /// — or satisfied by a stale reply for — another peer's exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RequestKey {
+pub(super) struct RequestKey {
     peer: AgentId,
     id: Uuid,
 }
@@ -49,53 +48,6 @@ impl RequestKey {
             peer: peer.clone(),
             id: envelope.id,
         })
-    }
-}
-
-#[derive(Debug)]
-struct CompletedResponse {
-    key: RequestKey,
-    response: Envelope,
-    wire_bytes: usize,
-}
-
-#[derive(Debug, Default)]
-struct CompletedCache {
-    queue: VecDeque<CompletedResponse>,
-    total_bytes: usize,
-}
-
-impl CompletedCache {
-    fn remember(&mut self, key: RequestKey, response: Envelope) {
-        let wire_bytes = serde_json::to_vec(&response)
-            .map(|bytes| bytes.len())
-            .unwrap_or(0);
-        // Oversized responses would dominate the budget; skip caching them
-        // rather than evicting everything else.
-        if wire_bytes > MAX_COMPLETED_CACHE_BYTES {
-            return;
-        }
-        while self.total_bytes + wire_bytes > MAX_COMPLETED_CACHE_BYTES
-            || self.queue.len() >= MAX_COMPLETED_CACHE_ENTRIES
-        {
-            let Some(evicted) = self.queue.pop_front() else {
-                break;
-            };
-            self.total_bytes -= evicted.wire_bytes;
-        }
-        self.total_bytes += wire_bytes;
-        self.queue.push_back(CompletedResponse {
-            key,
-            response,
-            wire_bytes,
-        });
-    }
-
-    fn replay(&self, key: &RequestKey) -> Option<Envelope> {
-        self.queue
-            .iter()
-            .find(|entry| &entry.key == key)
-            .map(|entry| entry.response.clone())
     }
 }
 
@@ -131,6 +83,44 @@ struct BrokerState {
     manifest: Option<Arc<Manifest>>,
     pending: HashMap<RequestKey, PendingRequest>,
     completed: CompletedCache,
+}
+
+impl BrokerState {
+    /// Atomically transition one pending request to its terminal outcome:
+    /// remove it from `pending`, tombstone `response` in `completed`, and
+    /// notify the awaiting QUIC task.
+    ///
+    /// Returns `None` if `key` is no longer pending, or `Some(delivered)`
+    /// indicating whether the waiter was still listening.
+    fn complete(&mut self, key: &RequestKey, response: Envelope) -> Option<bool> {
+        let pending = self.pending.remove(key)?;
+        self.completed.remember(key.clone(), response.clone());
+        Some(pending.response.send(response).is_ok())
+    }
+
+    /// Complete every pending entry matching `predicate` with an error
+    /// response built by `make_response`.
+    fn complete_matching(
+        &mut self,
+        predicate: impl Fn(&PendingRequest) -> bool,
+        make_response: impl Fn(&Envelope) -> Envelope,
+    ) {
+        let keys: Vec<RequestKey> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| predicate(pending))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(response) = self
+                .pending
+                .get(&key)
+                .map(|pending| make_response(&pending.request))
+            {
+                self.complete(&key, response);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -218,24 +208,17 @@ impl RequestBroker {
         // Sweep expired orphans lazily so cancellation cannot exhaust the
         // map; their terminal timeout is tombstoned so a peer-level retry of
         // the same envelope receives it rather than a fresh delivery.
-        let expired: Vec<_> = state
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.inserted_at.elapsed() > pending_ttl)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired {
-            if let Some(pending) = state.pending.remove(&key) {
-                let response = self.error_response(
-                    &pending.request,
+        state.complete_matching(
+            |pending| pending.inserted_at.elapsed() > pending_ttl,
+            |pending_req| {
+                self.error_response(
+                    pending_req,
                     "timeout",
                     "request timed out waiting for a response",
                     true,
-                );
-                state.completed.remember(key, response.clone());
-                let _ = pending.response.send(response);
-            }
-        }
+                )
+            },
+        );
         // The sweep above may have just tombstoned an earlier attempt of
         // THIS request key. Without this recheck a same-call retry would
         // fall through to a fresh delivery that the stale attempt's late
@@ -307,11 +290,7 @@ impl RequestBroker {
                     "request handler timed out",
                     true,
                 );
-                if state.pending.remove(&delivery.key).is_some() {
-                    state
-                        .completed
-                        .remember(delivery.key.clone(), timeout_response.clone());
-                }
+                state.complete(&delivery.key, timeout_response.clone());
                 timeout_response
             }
         }
@@ -358,9 +337,10 @@ impl RequestBroker {
             1 => candidates.pop().expect("exactly one candidate"),
             _ => return Err(BrokerError::AmbiguousRequest),
         };
-        let Some(pending) = state.pending.remove(&key) else {
-            return Err(BrokerError::RequestNotFound);
-        };
+        let pending = state
+            .pending
+            .get(&key)
+            .ok_or(BrokerError::RequestNotFound)?;
         let response =
             Envelope::response_to(&pending.request, self.local_agent_id.clone(), kind, payload);
         // Reject BEFORE consuming the pending entry: a response the
@@ -368,14 +348,12 @@ impl RequestBroker {
         // after the handler was already acked. A rejected reply leaves the
         // request pending so the handler can send a smaller one.
         if !reply_admission::admits(pending.request.id, &response) {
-            state.pending.insert(key, pending);
             return Err(BrokerError::InvalidPayload);
         }
-        state.completed.remember(key, response.clone());
-        pending
-            .response
-            .send(response)
-            .map_err(|_| BrokerError::RequestNotFound)
+        match state.complete(&key, response) {
+            Some(true) => Ok(()),
+            _ => Err(BrokerError::RequestNotFound),
+        }
     }
 
     pub async fn fail(
@@ -391,11 +369,12 @@ impl RequestBroker {
             id: request_id,
         };
         let mut state = self.state.lock().await;
-        if let Some(pending) = state.pending.remove(&key) {
-            let response = self.error_response(&pending.request, code, message, retryable);
-            state.completed.remember(key, response.clone());
-            drop(state);
-            let _ = pending.response.send(response);
+        if let Some(response) = state
+            .pending
+            .get(&key)
+            .map(|pending| self.error_response(&pending.request, code, message, retryable))
+        {
+            state.complete(&key, response);
         }
     }
 
@@ -406,23 +385,17 @@ impl RequestBroker {
         }
         state.handler = None;
         state.manifest = None;
-        let pending_keys: Vec<_> = state
-            .pending
-            .iter()
-            .filter_map(|(key, pending)| (pending.owner == client_id).then_some(key.clone()))
-            .collect();
-        for key in pending_keys {
-            if let Some(pending) = state.pending.remove(&key) {
-                let response = self.error_response(
-                    &pending.request,
+        state.complete_matching(
+            |pending| pending.owner == client_id,
+            |pending_req| {
+                self.error_response(
+                    pending_req,
                     "unhandled",
                     "application handler disconnected before replying",
                     true,
-                );
-                state.completed.remember(key, response.clone());
-                let _ = pending.response.send(response);
-            }
-        }
+                )
+            },
+        );
     }
 
     /// Drop the handler lease and pending requests for clients that are no
@@ -436,25 +409,17 @@ impl RequestBroker {
             state.handler = None;
             state.manifest = None;
         }
-        let orphans: Vec<_> = state
-            .pending
-            .iter()
-            .filter_map(|(key, pending)| {
-                (!live_clients.contains(&pending.owner)).then_some(key.clone())
-            })
-            .collect();
-        for key in orphans {
-            if let Some(pending) = state.pending.remove(&key) {
-                let response = self.error_response(
-                    &pending.request,
+        state.complete_matching(
+            |pending| !live_clients.contains(&pending.owner),
+            |pending_req| {
+                self.error_response(
+                    pending_req,
                     "unhandled",
                     "application handler disconnected before replying",
                     true,
-                );
-                state.completed.remember(key, response.clone());
-                let _ = pending.response.send(response);
-            }
-        }
+                )
+            },
+        );
     }
 
     pub async fn pending_count(&self) -> usize {

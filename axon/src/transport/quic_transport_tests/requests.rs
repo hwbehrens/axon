@@ -19,12 +19,7 @@ async fn send_request_bidirectional_default_error() {
 
     let result = pair
         .transport_a
-        .send_to(
-            &pair.directory_a,
-            &peer_b,
-            request.clone(),
-            Duration::from_secs(5),
-        )
+        .send_to(&peer_b, request.clone(), Duration::from_secs(5))
         .await
         .expect("send");
     let response = result.expect("expected response");
@@ -56,7 +51,7 @@ async fn send_request_rejects_invalid_bidirectional_reply() {
 
     let err = pair
         .transport_a
-        .send_to(&pair.directory_a, &peer_b, request, Duration::from_secs(5))
+        .send_to(&peer_b, request, Duration::from_secs(5))
         .await
         .expect_err("invalid bidirectional reply should be rejected");
     eprintln!("DEBUG err: {err:#}");
@@ -252,12 +247,7 @@ async fn send_with_timeout_honors_custom_request_timeout() {
 
     let err = pair
         .transport_a
-        .send_to(
-            &pair.directory_a,
-            &peer_b,
-            request,
-            Duration::from_millis(50),
-        )
+        .send_to(&peer_b, request, Duration::from_millis(50))
         .await
         .expect_err("custom request timeout should be enforced");
     // The whole exchange (including the refresh-and-retry dial) is bounded

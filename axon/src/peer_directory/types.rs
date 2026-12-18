@@ -240,7 +240,7 @@ pub enum PeerTrust {
     Enrolled,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerView {
     pub identity: PeerIdentity,
     pub trust: PeerTrust,

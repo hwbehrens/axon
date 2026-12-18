@@ -233,7 +233,7 @@ async fn revoked_peer_is_closed_and_never_redialled() {
         json!({"n": 1}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("initial send");
     assert!(pair.transport_a.has_connection(&agent_b).await);
@@ -254,12 +254,12 @@ async fn revoked_peer_is_closed_and_never_redialled() {
     );
     assert!(
         pair.transport_a
-            .send_to(&pair.directory_a, &agent_b, second, Duration::from_secs(5))
+            .send_to(&agent_b, second, Duration::from_secs(5))
             .await
             .is_err(),
         "revoked peer must be unreachable"
     );
-    pair.transport_a.maintain(&pair.directory_a).await;
+    pair.transport_a.maintain().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !pair.transport_a.has_connection(&agent_b).await,
@@ -277,7 +277,7 @@ async fn cancelled_revoke_still_tears_down_transport() {
 
     let first = Envelope::new(agent_a, agent_b.clone(), MessageKind::Message, json!({}));
     transport
-        .send_to(&directory, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("initial send");
     assert!(transport.has_connection(&agent_b).await);
@@ -346,7 +346,7 @@ async fn failed_revoke_leaves_transport_state_untouched() {
 
     let first = Envelope::new(agent_a, agent_b.clone(), MessageKind::Message, json!({}));
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("initial send");
 

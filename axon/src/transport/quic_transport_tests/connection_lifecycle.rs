@@ -26,18 +26,10 @@ async fn simultaneous_cross_dial_converges_to_one_connection() {
     );
 
     let (sent_a, sent_b) = tokio::join!(
-        pair.transport_a.send_to(
-            &pair.directory_a,
-            &agent_b,
-            message_a,
-            Duration::from_secs(5),
-        ),
-        pair.transport_b.send_to(
-            &pair.directory_b,
-            &agent_a,
-            message_b,
-            Duration::from_secs(5),
-        ),
+        pair.transport_a
+            .send_to(&agent_b, message_a, Duration::from_secs(5)),
+        pair.transport_b
+            .send_to(&agent_a, message_b, Duration::from_secs(5)),
     );
     sent_a.expect("A to B");
     sent_b.expect("B to A");
@@ -64,7 +56,7 @@ async fn explicit_refresh_advances_slot_and_reconnects() {
         json!({"attempt": 1}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("first send");
     pair.transport_a.close_peer(&agent_b, b"test refresh").await;
@@ -77,7 +69,7 @@ async fn explicit_refresh_advances_slot_and_reconnects() {
         json!({"attempt": 2}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, second, Duration::from_secs(5))
+        .send_to(&agent_b, second, Duration::from_secs(5))
         .await
         .expect("send after refresh");
     assert!(pair.transport_a.has_connection(&agent_b).await);
@@ -124,12 +116,7 @@ async fn revoking_one_peer_does_not_reject_an_unrelated_peers_handshake() {
         json!({"hello": "c"}),
     );
     trio.transport_a
-        .send_to(
-            &trio.directory_a,
-            &trio.agent_c,
-            message,
-            Duration::from_secs(5),
-        )
+        .send_to(&trio.agent_c, message, Duration::from_secs(5))
         .await
         .expect("send to unrelated peer must succeed after revoking B");
 }

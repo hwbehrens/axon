@@ -265,22 +265,25 @@ impl ConnectionManager {
         self.connecting_locks.lock().await.remove(agent_id);
     }
 
-    pub async fn maintain(&self, directory: &PeerDirectory) {
-        let enrolled: std::collections::HashSet<_> =
-            directory.enrolled_agent_ids().await.into_iter().collect();
+    pub async fn maintain(&self) {
+        let enrolled: std::collections::HashSet<_> = self
+            .directory
+            .enrolled_agent_ids()
+            .await
+            .into_iter()
+            .collect();
         self.reconnect.retain(&enrolled).await;
         for peer in enrolled {
             if self.registry.live_slot(&peer).await.is_some() {
                 continue;
             }
-            if directory.dial_targets(&peer).await.is_empty() {
+            if self.directory.dial_targets(&peer).await.is_empty() {
                 continue;
             }
             let Some(ticket) = self.reconnect.claim(peer.clone(), Instant::now()).await else {
                 continue;
             };
             let manager = self.clone();
-            let directory = directory.clone();
             let dial_cancel = manager.dial_token(&peer).await;
             self.tasks.spawn(async move {
                 // Observe shutdown AND per-peer revocation: a dial stuck in
@@ -297,7 +300,7 @@ impl ConnectionManager {
                     _ = dial_cancel.cancelled() => {
                         manager.reconnect.abandoned(&peer, ticket).await;
                     }
-                    result = manager.connect_peer(&directory, &peer, Instant::now() + DIAL_TIMEOUT) => {
+                    result = manager.connect_peer(&peer, Instant::now() + DIAL_TIMEOUT) => {
                         match result {
                             Ok(_) => manager.reconnect.succeeded(&peer, ticket).await,
                             Err(err) => {
@@ -318,12 +321,11 @@ impl ConnectionManager {
 
     pub async fn send_to(
         &self,
-        directory: &PeerDirectory,
         peer: &AgentId,
         envelope: Envelope,
         request_timeout: Duration,
     ) -> Result<Option<Envelope>, SendError> {
-        self.send_to_with_instance(directory, peer, envelope, request_timeout)
+        self.send_to_with_instance(peer, envelope, request_timeout)
             .await
             .map(|(response, _)| response)
     }
@@ -334,7 +336,6 @@ impl ConnectionManager {
     /// to reject responses whose connection has since been superseded.
     pub(crate) async fn send_to_with_instance(
         &self,
-        directory: &PeerDirectory,
         peer: &AgentId,
         envelope: Envelope,
         request_timeout: Duration,
@@ -356,10 +357,7 @@ impl ConnectionManager {
         let deadline = Instant::now().checked_add(request_timeout).ok_or_else(|| {
             SendError::pre_send_timeout(anyhow!("request timeout exceeds the supported range"))
         })?;
-        match self
-            .send_once(directory, peer, envelope.clone(), deadline)
-            .await
-        {
+        match self.send_once(peer, envelope.clone(), deadline).await {
             Ok(outcome) => Ok(outcome),
             Err(first_error) => {
                 debug!(
@@ -381,19 +379,18 @@ impl ConnectionManager {
                 if Instant::now() >= deadline {
                     return Err(first_error);
                 }
-                self.send_once(directory, peer, envelope, deadline).await
+                self.send_once(peer, envelope, deadline).await
             }
         }
     }
 
     async fn send_once(
         &self,
-        directory: &PeerDirectory,
         peer: &AgentId,
         envelope: Envelope,
         deadline: Instant,
     ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
-        let (instance_id, connection) = self.connect_peer(directory, peer, deadline).await?;
+        let (instance_id, connection) = self.connect_peer(peer, deadline).await?;
         let result = if envelope.kind.expects_response() {
             send_request(&connection, envelope, &self.local_agent_id, deadline)
                 .await

@@ -339,11 +339,7 @@ async fn send(
     // inside the transport (dial, write, and response waits are all
     // deadline-bounded), so every failure returns normally through the
     // retirement path.
-    match ctx
-        .transport
-        .send_to(&ctx.directory, &to, envelope, timeout)
-        .await
-    {
+    match ctx.transport.send_to(&to, envelope, timeout).await {
         Ok(response) => {
             ctx.counters.sent.fetch_add(1, Ordering::Relaxed);
             if response.is_some() {
