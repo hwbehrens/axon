@@ -248,3 +248,40 @@ fn load_refuses_oversized_identity_key_before_decoding() {
         "oversized input must be refused before decoding, got: {err:#}"
     );
 }
+
+#[test]
+fn inspect_identity_key_rejects_symlinks_and_oversized_files() {
+    let dir = tempdir().expect("tempdir");
+    let target = dir.path().join("real.key");
+    let valid_b64 = STANDARD.encode([7u8; 32]);
+    fs::write(&target, &valid_b64).expect("write target");
+
+    let link = dir.path().join("symlink.key");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    assert!(
+        matches!(
+            inspect_identity_key(&link).expect("inspect symlink"),
+            IdentityKeyStatus::Invalid(reason) if reason.contains("not a regular file")
+        ),
+        "doctor inspection must reject symlinked identity.key"
+    );
+
+    let big = dir.path().join("big.key");
+    fs::write(&big, "A".repeat(MAX_IDENTITY_KEY_BYTES + 1)).expect("write big");
+    assert!(
+        matches!(
+            inspect_identity_key(&big).expect("inspect oversized"),
+            IdentityKeyStatus::Invalid(reason) if reason.contains("exceeds")
+        ),
+        "doctor inspection must cap identity.key reads"
+    );
+
+    assert_eq!(
+        inspect_identity_key(&target).expect("inspect valid"),
+        IdentityKeyStatus::Valid
+    );
+    assert_eq!(
+        inspect_identity_key(&dir.path().join("missing.key")).expect("inspect missing"),
+        IdentityKeyStatus::Missing
+    );
+}

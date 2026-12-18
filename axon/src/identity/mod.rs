@@ -83,8 +83,10 @@ impl Identity {
         let public_key = self.signing_key.verifying_key().to_bytes();
         let pkcs8 = Zeroizing::new(ed25519_pkcs8_v2(&seed, &public_key));
 
+        // Borrow `pkcs8` directly so no unzeroized heap copy of the private
+        // key DER is allocated for rcgen.
         let private_key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_slice().to_vec()),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_slice()),
         );
         let key_pair = KeyPair::from_der_and_sign_algo(&private_key_der, &PKCS_ED25519)
             .context("failed to build rcgen key pair")?;
@@ -114,14 +116,63 @@ impl Identity {
 /// file before any decoding happens.
 const MAX_IDENTITY_KEY_BYTES: usize = 4096;
 
+/// Read-only inspection outcome for `identity.key` shared by `axon doctor`.
+///
+/// Enforces the exact same symlink/FIFO/size-bound/UTF-8/seed-length
+/// validation and zeroization as daemon startup without mutating disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityKeyStatus {
+    Missing,
+    Valid,
+    Invalid(String),
+}
+
+/// Inspect `identity.key` with full daemon-parity hardening (refusing
+/// symlinks, FIFOs, devices, and oversized files before reading; wiping key
+/// bytes in memory on drop).
+pub fn inspect_identity_key(path: &Path) -> Result<IdentityKeyStatus> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(IdentityKeyStatus::Missing),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(IdentityKeyStatus::Invalid(format!(
+            "identity.key is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_IDENTITY_KEY_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if raw.len() > MAX_IDENTITY_KEY_BYTES {
+        return Ok(IdentityKeyStatus::Invalid(format!(
+            "identity.key exceeds the {MAX_IDENTITY_KEY_BYTES}-byte maximum"
+        )));
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return Ok(IdentityKeyStatus::Invalid(
+            "identity.key is non-UTF-8; expected base64 text".to_string(),
+        ));
+    };
+    match decode_seed_from_base64_text(text, path) {
+        Ok(_seed) => Ok(IdentityKeyStatus::Valid),
+        Err(err) => Ok(IdentityKeyStatus::Invalid(err.to_string())),
+    }
+}
+
 /// Load the existing signing key, or `None` when `identity.key` is absent
 /// (first run, which generates and persists a new key).
 ///
 /// The path itself is inspected with `symlink_metadata`, so symlinks, FIFOs,
 /// devices, and directories are refused rather than followed or opened (an
 /// `open` on a FIFO with no writer would block startup forever). The encoded
-/// key is read through a bounded `take`, so oversized input is rejected
-/// before base64 decoding allocates anything proportional to it.
+/// key is read through a bounded `take` into a `Zeroizing` buffer so oversized
+/// input is rejected before decoding and key bytes are wiped on drop.
 fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -140,7 +191,7 @@ fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
     enforce_private_key_permissions(path)?;
 
     let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut raw = Vec::new();
+    let mut raw = Zeroizing::new(Vec::new());
     file.take(MAX_IDENTITY_KEY_BYTES as u64 + 1)
         .read_to_end(&mut raw)
         .with_context(|| format!("failed to read {}", path.display()))?;
@@ -160,11 +211,11 @@ fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
             path.display()
         )
     })?;
-    let seed = Zeroizing::new(decode_seed_from_base64_text(text, path)?);
+    let seed = decode_seed_from_base64_text(text, path)?;
     Ok(Some(SigningKey::from_bytes(&seed)))
 }
 
-fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<[u8; 32]> {
+fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     let bytes = Zeroizing::new(STANDARD.decode(text.trim()).map_err(|err| {
         anyhow!(
             "invalid identity.key contents at {}: expected base64 text containing a 32-byte seed ({err}). \
@@ -180,7 +231,7 @@ fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<[u8; 32]> {
             bytes.len()
         )
     })?;
-    Ok(seed)
+    Ok(Zeroizing::new(seed))
 }
 
 fn write_seed_as_base64(path: &Path, seed: &[u8; 32]) -> Result<()> {

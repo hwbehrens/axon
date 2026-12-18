@@ -10,13 +10,21 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
-use crate::ipc::{DaemonReply, MAX_REQ_ID_BYTES, encode_reply_line};
+use crate::ipc::{MAX_IPC_LINE_LENGTH, MAX_REQ_ID_BYTES};
 use crate::manifest::Manifest;
 use crate::message::{AgentId, Envelope, MAX_MESSAGE_SIZE, MessageKind};
 
 pub const MAX_PENDING_REQUESTS: usize = 1024;
 const MAX_COMPLETED_CACHE_ENTRIES: usize = 256;
 const MAX_COMPLETED_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Exact byte length of the `DaemonReply::SendOk` JSON wrapper excluding the
+/// `response` envelope body itself, reserving a 36-byte UUID `msg_id`,
+/// worst-case JSON-escaped `req_id` (`\u0000` × `MAX_REQ_ID_BYTES`), and the
+/// trailing `\n`:
+/// `{"ok":true,"msg_id":"<36>","req_id":"<6*MAX_REQ_ID_BYTES>","response":}\n`
+const SEND_OK_WORST_CASE_OVERHEAD: usize =
+    r#"{"ok":true,"msg_id":"","req_id":"","response":}"#.len() + 36 + (MAX_REQ_ID_BYTES * 6) + 1;
 
 #[derive(Debug)]
 pub struct RequestDelivery {
@@ -68,6 +76,10 @@ impl CompletedCache {
         let wire_bytes = serde_json::to_vec(&response)
             .map(|bytes| bytes.len())
             .unwrap_or(0);
+        self.remember_with_size(key, response, wire_bytes);
+    }
+
+    fn remember_with_size(&mut self, key: RequestKey, response: Envelope, wire_bytes: usize) {
         if wire_bytes > MAX_COMPLETED_CACHE_BYTES {
             return;
         }
@@ -138,6 +150,18 @@ impl BrokerState {
     fn complete(&mut self, key: &RequestKey, response: Envelope) -> Option<bool> {
         let pending = self.pending.remove(key)?;
         self.completed.remember(key.clone(), response.clone());
+        Some(pending.response.send(response).is_ok())
+    }
+
+    fn complete_with_size(
+        &mut self,
+        key: &RequestKey,
+        response: Envelope,
+        serialized_bytes: usize,
+    ) -> Option<bool> {
+        let pending = self.pending.remove(key)?;
+        self.completed
+            .remember_with_size(key.clone(), response.clone(), serialized_bytes);
         Some(pending.response.send(response).is_ok())
     }
 
@@ -288,8 +312,12 @@ impl RequestBroker {
         })
     }
 
-    pub async fn await_response(&self, delivery: RequestDelivery, deadline: Duration) -> Envelope {
-        match tokio::time::timeout(deadline, delivery.response).await {
+    pub async fn await_response(
+        &self,
+        mut delivery: RequestDelivery,
+        deadline: Duration,
+    ) -> Envelope {
+        match tokio::time::timeout(deadline, &mut delivery.response).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => self.error_response(
                 &delivery.request,
@@ -299,9 +327,15 @@ impl RequestBroker {
             ),
             Err(_) => {
                 let mut state = self.state.lock().await;
-                // A reply can land after the deadline fires but before this
-                // branch acquires the lock; return the recorded outcome so
-                // requester and handler never diverge.
+                // Keep `delivery.response` alive until `state` is locked so a
+                // handler reply racing the deadline either lands on the live
+                // channel (handler gets Ok AND requester receives that exact
+                // reply regardless of CompletedCache eviction) or loses the
+                // lock to us (handler gets RequestNotFound AND requester gets
+                // timeout) — handler and requester never diverge.
+                if let Ok(response) = delivery.response.try_recv() {
+                    return response;
+                }
                 if let Some(recorded) = state.completed.replay(&delivery.key) {
                     return recorded;
                 }
@@ -333,20 +367,35 @@ impl RequestBroker {
         if !payload.is_object() {
             return Err(BrokerError::InvalidPayload);
         }
-        let mut candidates: Vec<RequestKey> = state
-            .pending
-            .iter()
-            .filter(|(key, pending)| {
-                key.id == request_id
-                    && pending.owner == client_id
-                    && peer.as_ref().is_none_or(|peer| &key.peer == peer)
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        let key = match candidates.len() {
-            0 => return Err(BrokerError::RequestNotFound),
-            1 => candidates.pop().expect("exactly one candidate"),
-            _ => return Err(BrokerError::AmbiguousRequest),
+        let key = match peer {
+            Some(peer_id) => {
+                let key = RequestKey {
+                    peer: peer_id,
+                    id: request_id,
+                };
+                if state
+                    .pending
+                    .get(&key)
+                    .is_some_and(|pending| pending.owner == client_id)
+                {
+                    key
+                } else {
+                    return Err(BrokerError::RequestNotFound);
+                }
+            }
+            None => {
+                let mut candidates: Vec<RequestKey> = state
+                    .pending
+                    .iter()
+                    .filter(|(key, pending)| key.id == request_id && pending.owner == client_id)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                match candidates.len() {
+                    0 => return Err(BrokerError::RequestNotFound),
+                    1 => candidates.pop().expect("exactly one candidate"),
+                    _ => return Err(BrokerError::AmbiguousRequest),
+                }
+            }
         };
         let pending = state
             .pending
@@ -354,13 +403,10 @@ impl RequestBroker {
             .ok_or(BrokerError::RequestNotFound)?;
         let response =
             Envelope::response_to(&pending.request, self.local_agent_id.clone(), kind, payload);
-        // Validate against both wire and requester-side IPC framing BEFORE
-        // consuming the pending entry so the handler can retry with a smaller
-        // payload if rejected.
-        if !admits_reply_frame(pending.request.id, &response) {
+        let Some(serialized_bytes) = admitted_reply_size(&response) else {
             return Err(BrokerError::InvalidPayload);
-        }
-        match state.complete(&key, response) {
+        };
+        match state.complete_with_size(&key, response, serialized_bytes) {
             Some(true) => Ok(()),
             _ => Err(BrokerError::RequestNotFound),
         }
@@ -485,24 +531,22 @@ impl RequestBroker {
     }
 }
 
-/// True when `response` fits both the QUIC wire frame (`MAX_MESSAGE_SIZE`) and
-/// the requester daemon's `DaemonReply::SendOk` IPC line, reserving the
-/// worst-case JSON-escaped `req_id` (`MAX_REQ_ID_BYTES` × 6 bytes for `\u0000`).
-fn admits_reply_frame(msg_id: Uuid, response: &Envelope) -> bool {
-    let wire_fits = response
-        .wire_encode()
-        .is_ok_and(|bytes| bytes.len() <= MAX_MESSAGE_SIZE as usize);
-    if !wire_fits {
-        return false;
+/// Return the serialized `Envelope` byte length when `response` fits both the
+/// QUIC wire frame (`MAX_MESSAGE_SIZE`) and the requester daemon's worst-case
+/// `DaemonReply::SendOk` IPC line, or `None` if it exceeds either bound.
+fn admitted_reply_size(response: &Envelope) -> Option<usize> {
+    let serialized = serde_json::to_vec(response).ok()?;
+    let env_len = serialized.len();
+    if env_len + SEND_OK_WORST_CASE_OVERHEAD > MAX_IPC_LINE_LENGTH {
+        return None;
     }
-    let worst_case_req_id = "\u{0}".repeat(MAX_REQ_ID_BYTES);
-    let send_reply = DaemonReply::SendOk {
-        ok: true,
-        msg_id,
-        req_id: Some(worst_case_req_id),
-        response: Some(response.clone()),
-    };
-    encode_reply_line(&send_reply).is_ok()
+    if env_len > MAX_MESSAGE_SIZE as usize {
+        let wire_len = response.wire_encode().ok()?.len();
+        if wire_len > MAX_MESSAGE_SIZE as usize {
+            return None;
+        }
+    }
+    Some(env_len)
 }
 
 #[cfg(test)]
