@@ -122,7 +122,7 @@ impl Signer for HybridSigner {
 }
 
 /// Package a [`HybridQuicCertificate`] into a `rustls` [`CertifiedKey`].
-pub(crate) fn build_hybrid_certified_key(cert: &HybridQuicCertificate) -> Arc<CertifiedKey> {
+pub fn build_hybrid_certified_key(cert: &HybridQuicCertificate) -> Arc<CertifiedKey> {
     let key: Arc<dyn SigningKey> = Arc::new(HybridSigningKey::from_cert(cert));
     Arc::new(CertifiedKey::new(
         vec![CertificateDer::from(cert.cert_der.clone())],
@@ -133,7 +133,7 @@ pub(crate) fn build_hybrid_certified_key(cert: &HybridQuicCertificate) -> Arc<Ce
 /// Verify a composite Ed25519 + ML-DSA-65 TLS 1.3 handshake signature against
 /// the peer's presented X.509v3 certificate. Both component signatures MUST
 /// verify.
-pub(crate) fn verify_hybrid_tls13_signature(
+pub fn verify_hybrid_tls13_signature(
     message: &[u8],
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,

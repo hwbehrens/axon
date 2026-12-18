@@ -49,7 +49,8 @@ const HYBRID_ALG_ID_DER: [u8; 12] = [
 /// - `SEQUENCE` (2,001 bytes = `0x07d1`)
 /// - `AlgorithmIdentifier` (12 bytes, absent parameters)
 /// - `BIT STRING` (1,985 bytes = `0x07c1`, 0 unused bits)
-/// followed immediately by `ed25519_pk (32) || mldsa65_pk (1,952)`.
+///
+/// Followed immediately by `ed25519_pk (32) || mldsa65_pk (1,952)`.
 pub const HYBRID_SPKI_PREFIX: [u8; 21] = [
     0x30, 0x82, 0x07, 0xd1, // SEQUENCE (2001 bytes)
     0x30, 0x0a, // AlgorithmIdentifier SEQUENCE (10 bytes)

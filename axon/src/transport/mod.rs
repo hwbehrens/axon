@@ -55,5 +55,8 @@ pub struct PairRequest {
 
 pub use connection::{SendError, default_error_response};
 pub use connection_registry::ConnectionId;
+pub use hybrid_tls::{
+    HYBRID_ED25519_MLDSA65_SCHEME, build_hybrid_certified_key, verify_hybrid_tls13_signature,
+};
 pub use quic_transport::{ConnectionManager, InboundReceiver, ResponseHandlerFn, TransportConfig};
 pub use tls::extract_ed25519_pubkey_from_cert_der;
