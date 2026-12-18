@@ -20,7 +20,7 @@ Usability > correctness > consistency with spec.
 - CLI command changes → update `axon/tests/cli_contract/`.
 - Doctor behavior changes → update `axon/tests/doctor_contract.rs`.
 - Help text and examples changes → update `README.md`.
-- Exit codes: 0 (success), 1 (local/runtime failure), 2 (usage/application failure), 3 (request timeout).
+- Exit codes: 0 (success), 1 (local/runtime failure), 2 (usage/application failure), 3 (any send-kind timeout: `request` or `notify`).
 
 ## Test targets
 

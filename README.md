@@ -304,8 +304,11 @@ These are compile-time constants and cannot be changed via configuration.
 | `DIAL_TIMEOUT` | `10s` | `transport/mod.rs` | Maximum time for a single outbound QUIC dial including handshake. Also bounds how long a fresh preferred-direction candidate may replace a healthy connection-slot incumbent (the simultaneous cross-dial race window). |
 | `MAX_TRACKED_SERVICES` | `1024` | `discovery/mod.rs` | Maximum mDNS service instances tracked for stale-observation diffing; overflow evicts the oldest-inserted service and emits lost events. |
 | `MDNS_REFRESH_INTERVAL` | `30s` | `discovery/mod.rs` | Re-emission cadence for unchanged mDNS records so live peers do not expire at `OBSERVATION_STALE_TIMEOUT`. |
+| `MDNS_TEARDOWN_ACK_TIMEOUT` | `500ms` | `discovery/mod.rs` | Bound on waiting for mDNS unregister/shutdown acknowledgements during daemon teardown. |
 | `MAX_DISPLAY_NAME_BYTES` | `128` | `discovery/mod.rs` | Maximum UTF-8 bytes retained from an advertised mDNS display name after control-character sanitization. |
 | `MAX_IDENTITY_KEY_BYTES` | `4096` | `identity/mod.rs` | Hard read cap on `identity.key` before base64 decoding. |
+| `MAX_CONFIG_BYTES` | `64 KiB` | `config/mod.rs` | Hard read cap on `config.yaml` before YAML parsing. |
+| `MAX_LOCK_PID_BYTES` | `64` | `daemon/lockfile.rs` | Hard read cap on `daemon.pid` when inspecting the diagnostic PID line. |
 | `MAX_REQUEST_TIMEOUT_SECS` | `3600` | `daemon/commands/send.rs` | Upper bound for caller-supplied `timeout_secs`; larger values are rejected with `invalid_command` instead of overflowing deadline arithmetic. |
 | `PAIR_REQUEST_LOG_WINDOW` | `30s` | `transport/tls.rs` | Rate-limit window for repeated unknown-peer pairing events. |
 | `MAX_PAIR_REQUEST_SEEN` | `256` | `transport/tls.rs` | Hard entry cap on unknown peer IDs tracked for pairing-hint rate limiting (O(1) oldest eviction). |

@@ -55,25 +55,19 @@ fn try_queue_error(
     }
 }
 
-pub(super) async fn handle_client(
-    socket: UnixStream,
-    client_id: u64,
-    out_tx: mpsc::Sender<Arc<str>>,
+#[derive(Clone, Copy)]
+enum WriterCloseMode {
+    Immediate,
+    FlushQueued,
+}
+
+fn spawn_writer(
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
     mut out_rx: mpsc::Receiver<Arc<str>>,
-    cmd_tx: mpsc::Sender<CommandEvent>,
-    cancel: CancellationToken,
-) -> Result<()> {
-    #[derive(Clone, Copy)]
-    enum WriterCloseMode {
-        Immediate,
-        FlushQueued,
-    }
-
-    let (read_half, mut write_half) = socket.into_split();
-    let writer_cancel = cancel.clone();
-    let (writer_close_tx, mut writer_close_rx) = oneshot::channel::<WriterCloseMode>();
-
-    let mut writer_handle = tokio::spawn(async move {
+    writer_cancel: CancellationToken,
+    mut writer_close_rx: oneshot::Receiver<WriterCloseMode>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let mut close_mode = WriterCloseMode::Immediate;
         loop {
             tokio::select! {
@@ -83,13 +77,10 @@ pub(super) async fn handle_client(
                     break;
                 }
                 maybe_line = out_rx.recv() => {
-                    let Some(line) = maybe_line else {
-                        break;
-                    };
-                    if write_half.write_all(line.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    if write_half.write_all(b"\n").await.is_err() {
+                    let Some(line) = maybe_line else { break };
+                    if write_half.write_all(line.as_bytes()).await.is_err()
+                        || write_half.write_all(b"\n").await.is_err()
+                    {
                         break;
                     }
                 }
@@ -98,17 +89,64 @@ pub(super) async fn handle_client(
 
         if matches!(close_mode, WriterCloseMode::FlushQueued) {
             while let Ok(line) = out_rx.try_recv() {
-                if write_half.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if write_half.write_all(b"\n").await.is_err() {
+                if write_half.write_all(line.as_bytes()).await.is_err()
+                    || write_half.write_all(b"\n").await.is_err()
+                {
                     break;
                 }
             }
         }
 
         let _ = write_half.shutdown().await;
-    });
+    })
+}
+
+async fn drain_overlong_line(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    client_id: u64,
+    cancel: &CancellationToken,
+) {
+    let mut drained = 0usize;
+    let deadline =
+        tokio::time::sleep_until(tokio::time::Instant::now() + IPC_OVERLONG_DRAIN_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        let available_len = tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = &mut deadline => {
+                tracing::warn!(client_id, "timed out draining overlong IPC line");
+                break;
+            }
+            read_result = reader.fill_buf() => match read_result {
+                Ok([]) | Err(_) => break,
+                Ok(chunk) => match chunk.iter().position(|&b| b == b'\n') {
+                    Some(pos) => {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    None => chunk.len(),
+                },
+            }
+        };
+        drained += available_len;
+        reader.consume(available_len);
+        if drained > MAX_IPC_LINE_LENGTH {
+            break;
+        }
+    }
+}
+
+pub(super) async fn handle_client(
+    socket: UnixStream,
+    client_id: u64,
+    out_tx: mpsc::Sender<Arc<str>>,
+    out_rx: mpsc::Receiver<Arc<str>>,
+    cmd_tx: mpsc::Sender<CommandEvent>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let (read_half, write_half) = socket.into_split();
+    let (writer_close_tx, writer_close_rx) = oneshot::channel::<WriterCloseMode>();
+    let mut writer_handle = spawn_writer(write_half, out_rx, cancel.clone(), writer_close_rx);
 
     let mut reader = BufReader::new(read_half);
     // Start compact (1 KiB) instead of eagerly reserving 64 KiB per idle
@@ -133,72 +171,26 @@ pub(super) async fn handle_client(
                     writer_close_mode = WriterCloseMode::FlushQueued;
                 }
                 if !newline_consumed {
-                    // Drain the remainder of the overlong line (bounded in
-                    // bytes and in time, and interruptible by cancellation)
-                    // before closing: closing with unread inbound data sends
-                    // RST, which would discard the queued error reply before
-                    // the client can read it.
-                    let mut drained = 0usize;
-                    let deadline = tokio::time::sleep_until(
-                        tokio::time::Instant::now() + IPC_OVERLONG_DRAIN_TIMEOUT,
-                    );
-                    tokio::pin!(deadline);
-                    loop {
-                        let available_len = tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = &mut deadline => {
-                                tracing::warn!(client_id, "timed out draining overlong IPC line");
-                                break;
-                            }
-                            read_result = reader.fill_buf() => match read_result {
-                                Ok([]) => break, // EOF
-                                Ok(chunk) => {
-                                    let newline = chunk.iter().position(|&b| b == b'\n');
-                                    match newline {
-                                        Some(pos) => {
-                                            reader.consume(pos + 1);
-                                            break;
-                                        }
-                                        None => chunk.len(),
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        };
-                        drained += available_len;
-                        reader.consume(available_len);
-                        if drained > MAX_IPC_LINE_LENGTH {
-                            // Hostile never-terminated stream: stop reading.
-                            break;
-                        }
-                    }
+                    drain_overlong_line(&mut reader, client_id, &cancel).await;
                 }
-                break; // Close connection — command boundary was restored above
+                break;
             }
             ReadLineOutcome::Eof => {
-                // Flush any error replies already queued before the client
-                // half-closed its write side (shutdown(SHUT_WR)).
                 writer_close_mode = WriterCloseMode::FlushQueued;
                 break;
             }
             ReadLineOutcome::IncompleteEof => break,
             ReadLineOutcome::Line => {}
         }
-        let line = match std::str::from_utf8(&buf) {
-            Ok(s) => s,
-            Err(_) => {
-                if !try_queue_error(&out_tx, IpcErrorCode::InvalidCommand, None) {
-                    break;
-                }
-                continue;
+
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            if !try_queue_error(&out_tx, IpcErrorCode::InvalidCommand, None) {
+                break;
             }
+            continue;
         };
         match serde_json::from_str::<IpcCommand>(line) {
             Ok(command) => {
-                // Ingress bound on the echoed correlation id: an overlong
-                // req_id would make the reply frame exceed the line limit
-                // (spec/IPC.md §3). Rejected as a field constraint, without
-                // echoing the offending value.
                 if command
                     .req_id()
                     .is_some_and(|req_id| req_id.len() > MAX_REQ_ID_BYTES)
@@ -208,10 +200,6 @@ pub(super) async fn handle_client(
                     }
                     continue;
                 }
-                // Cancellation-aware: shutdown (or eviction) must be able to
-                // interrupt a handler blocked on a full command channel,
-                // otherwise the daemon's receiver can stop draining while
-                // this task stays parked past IPC shutdown.
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     result = cmd_tx.send(CommandEvent { client_id, command }) => {
@@ -219,7 +207,7 @@ pub(super) async fn handle_client(
                     }
                 }
             }
-            Err(_err) => {
+            Err(_) => {
                 if !try_queue_error(&out_tx, IpcErrorCode::InvalidCommand, extract_req_id(line)) {
                     break;
                 }
@@ -228,7 +216,7 @@ pub(super) async fn handle_client(
     }
 
     let _ = writer_close_tx.send(writer_close_mode);
-    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_handle)
+    if tokio::time::timeout(Duration::from_secs(1), &mut writer_handle)
         .await
         .is_err()
     {

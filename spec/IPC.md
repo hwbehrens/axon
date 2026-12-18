@@ -197,7 +197,7 @@ Resolve one pending request delivered to the current handler.
 {"ok":true,"request_id":"<uuid>"}
 ```
 
-Only the handler that received the request may reply. Exactly one reply is admitted. Requests are correlated per authenticated remote peer: `request_id` alone can be ambiguous when two peers present the same UUID. Supplying `peer` (the `from` identity delivered with the request event) disambiguates; when it is omitted and the ID matches several pending requests, the reply is rejected with `invalid_command` rather than being routed to an arbitrary peer. Duplicate, late, unknown, and non-owner replies are rejected explicitly. A reply whose encoded envelope would exceed the 65,536-byte wire limit is rejected with `invalid_command` before the request is consumed; the handler may retry with a smaller payload.
+Only the handler that received the request may reply. Exactly one reply is admitted. Requests are correlated per authenticated remote peer: `request_id` alone can be ambiguous when two peers present the same UUID. Supplying `peer` (the `from` identity delivered with the request event) disambiguates; when it is omitted and the ID matches several pending requests, the reply is rejected with `invalid_command` rather than being routed to an arbitrary peer. Duplicate, late, unknown, and non-owner replies are rejected explicitly. A reply whose encoded envelope would exceed the 65,536-byte wire limit or the requester daemon's framed IPC `send` reply limit (reserving worst-case `req_id` escaping headroom) is rejected with `invalid_command` before the request is consumed; the handler may retry with a smaller payload.
 
 ### 4.9 `who_can`
 
@@ -255,7 +255,7 @@ blocks `who_can`, and parked `who_can` work is bounded.
 |---|---|
 | `invalid_command` | Malformed JSON, unknown command, or invalid/mutually exclusive fields. |
 | `command_too_large` | IPC command exceeds 65,536 bytes. |
-| `message_too_large` | A reply or event would exceed the 65,536-byte line limit. The payload was refused, never truncated. The variable-length `peers` and `who_can` replies are bounded by construction instead and marked `truncated` (§4.2, §4.9). |
+| `message_too_large` | An outbound `send` envelope exceeds the 65,536-byte wire limit, or an IPC reply/event would exceed the 65,536-byte line limit. The payload was refused, never truncated. The variable-length `peers` and `who_can` replies are bounded by construction instead and marked `truncated` (§4.2, §4.9). |
 | `peer_not_found` | Target is not an enrolled peer. |
 | `peer_not_observed` | Candidate enrollment names no current observation. |
 | `peer_conflict` | Agent ID/public-key binding conflicts with enrolled state. |

@@ -93,7 +93,7 @@ async fn run_daemon_inner(
     };
     paths.ensure_root_exists()?;
     paths.reject_legacy_peer_state()?;
-    let mut daemon_lock = DaemonLock::acquire(&paths.daemon_lock)?;
+    let daemon_lock = DaemonLock::acquire(&paths.daemon_lock)?;
     let config = Config::load(&paths.config).await?;
     let port = config.effective_port(opts.port);
     let identity = Identity::load_or_generate(&paths)?;
@@ -188,8 +188,7 @@ async fn run_daemon_inner(
         manifest_cache: ManifestCache::new(),
         who_can_gate: Arc::new(tokio::sync::Mutex::new(())),
     };
-    let (peer_edit_tx, peer_edit_done_rx, mut peer_edit_worker) =
-        spawn_peer_edit_worker(ctx.clone());
+    let (peer_edit_tx, peer_edit_done_rx, peer_edit_worker) = spawn_peer_edit_worker(ctx.clone());
     let budgets = EventLoopBudgets {
         send_budget: Arc::new(Semaphore::new(
             opts.max_inflight_sends.unwrap_or(MAX_INFLIGHT_SENDS),
@@ -206,18 +205,41 @@ async fn run_daemon_inner(
         peer_edit_done_rx,
     };
 
-    let mut send_tasks = event_loop::run(ctx, cancel.clone(), channels, budgets, &mut tasks).await;
+    let send_tasks = event_loop::run(ctx, cancel.clone(), channels, budgets, &mut tasks).await;
 
+    shutdown_daemon(
+        cancel,
+        peer_edit_worker,
+        directory,
+        transport,
+        send_tasks,
+        tasks,
+        ipc,
+        daemon_lock,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn shutdown_daemon(
+    cancel: CancellationToken,
+    mut peer_edit_worker: tokio::task::JoinHandle<()>,
+    directory: PeerDirectory,
+    transport: ConnectionManager,
+    mut send_tasks: JoinSet<()>,
+    mut tasks: JoinSet<Result<()>>,
+    ipc: IpcServer,
+    mut daemon_lock: DaemonLock,
+) -> Result<()> {
     info!("shutting down AXON daemon");
     cancel.cancel();
 
     // `event_loop::run` dropped `peer_edit_tx`, so the FIFO worker drains
     // every accepted edit and revocation teardown before exiting. On timeout,
-    // aborting `peer_edit_worker` stops any queued follow-up edits from
-    // starting, and `directory.wait_pending_saves` checks whether an already-
-    // started `save_sync` blocking task is still in flight; if so, we do NOT
-    // release `daemon.pid` so the kernel retains the `flock` until this
-    // process actually exits and no successor can race the delayed rename.
+    // aborting `peer_edit_worker` stops queued follow-up edits, and
+    // `directory.wait_pending_saves` checks whether a `save_sync` blocking
+    // task is still active; if so, keep `daemon.pid` locked until process exit
+    // so no successor daemon can race the delayed rename.
     let mut edit_drain_error: Option<anyhow::Error> = None;
     match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut peer_edit_worker).await {
         Ok(Ok(())) => {}
@@ -237,18 +259,8 @@ async fn run_daemon_inner(
     let saves_drained = directory.wait_pending_saves(Duration::from_secs(1)).await;
 
     transport.close_all().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while send_tasks.join_next().await.is_some() {}
-    })
-    .await;
-    send_tasks.abort_all();
-    while send_tasks.join_next().await.is_some() {}
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    drain_join_set(&mut send_tasks, Duration::from_secs(2)).await;
+    drain_join_set(&mut tasks, Duration::from_secs(2)).await;
     let cleanup_result = ipc.shutdown().await;
     if saves_drained {
         if let Err(err) = daemon_lock.release() {
@@ -266,6 +278,12 @@ async fn run_daemon_inner(
     }
     info!("shutdown complete");
     Ok(())
+}
+
+async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, async { while set.join_next().await.is_some() {} }).await;
+    set.abort_all();
+    while set.join_next().await.is_some() {}
 }
 
 /// Subscribe with inbound gap accounting so lagged evictions are visible.

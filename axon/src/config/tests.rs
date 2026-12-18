@@ -154,9 +154,8 @@ async fn duplicate_keys_are_rejected() {
 
 /// Pins every observable difference from `serde_yaml` 0.9 found by the
 /// differential probe for the `serde-saphyr` swap (DEC-030), so a future
-/// parser change surfaces here instead of in a user's `config.yaml`. `name`
-/// and `port` values still pass through [`PersistedConfig::validate`];
-/// `advertise_addr` has no semantic gate.
+/// parser change surfaces here instead of in a user's `config.yaml`. `name`,
+/// `port`, and `advertise_addr` still pass through [`PersistedConfig::validate`].
 #[tokio::test]
 async fn yaml_semantics_that_changed_with_the_parser_swap() {
     let alice_7200 = PersistedConfig {
