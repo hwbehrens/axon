@@ -1,3 +1,24 @@
+//! Physical QUIC/TLS transport, connection-slot ownership, and reconnects.
+//!
+//! # Load-bearing invariants
+//! - **Single slot & generation safety:** each peer has at most one active
+//!   QUIC slot in `ConnectionRegistry` with a monotonic [`ConnectionId`].
+//!   Stale attempt/teardown outcomes never clear a newer generation.
+//! - **Revocation & epochs:** revocations must go through
+//!   [`ConnectionManager::revoke_peer`], which spawns a detached tracked task
+//!   (ignoring shutdown cancellation) to commit directory removal before
+//!   tearing down transport. `EnrollmentEpochs` entries are never pruned (to
+//!   prevent ABA reuse after re-enrollment) and lock poisoning fails closed.
+//! - **Admission & bounds:** `handshake_semaphore` bounds pre-auth handshakes
+//!   (each bounded to `DIAL_TIMEOUT`) off the accept loop;
+//!   `connection_semaphore` enforces the post-mTLS peer limit. Admission checks
+//!   the published pinning snapshot (the same oracle TLS reads), never live
+//!   directory state under the registry lock.
+//! - **Whole-exchange deadlines:** every send-path await recomputes remaining
+//!   budget from one caller deadline (dial lock, DNS resolution, QUIC
+//!   handshake, write, response read) and preserves `timeout` classification
+//!   end to end (`spec/IPC.md` §5).
+
 mod connection;
 mod connection_registry;
 mod dialer;

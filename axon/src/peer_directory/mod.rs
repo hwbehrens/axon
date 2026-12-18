@@ -1,3 +1,21 @@
+//! Sole logical owner of peer identities, trust pins, configured locators,
+//! live mDNS observations, and derived immutable TLS pinning snapshots.
+//!
+//! # Load-bearing invariants
+//! - Discovery adds untrusted candidates only; explicit enrollment is the sole
+//!   transition into [`PinningSnapshot`]. Only enrolled intent and configured
+//!   locators are persisted in `peers.json` (never mDNS liveness or observed
+//!   addresses).
+//! - Persistent mutations execute as one serialized transaction under
+//!   `save_lock` (lock ordering: `save_lock` -> state lock) on a detached
+//!   worker tracked by `pending_saves`, so caller cancellation cannot leave
+//!   disk ahead of memory. `PeerStore::save` never errors after its atomic
+//!   rename (post-rename parent-directory sync failures log a warning).
+//! - `observation_index` stays ghost-free (every entry resolves to a live
+//!   observation, and revocation clears the record's observations at commit);
+//!   conflicting locator evidence is quarantined rather than resolved by
+//!   last-writer-wins.
+
 mod state;
 mod store;
 mod types;

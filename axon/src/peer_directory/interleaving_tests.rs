@@ -1,7 +1,5 @@
-//! Round-seven review regressions (DEC-022): revocation interleavings and
-//! transactional-persistence abort/cancellation behavior.
-//!
-//! Split from `tests.rs` for file-length limits.
+//! Revocation-interleaving and transactional-persistence abort/cancellation
+//! tests for [`PeerDirectory`] (DEC-022).
 
 use super::tests::{directory, identity, observation};
 use super::*;

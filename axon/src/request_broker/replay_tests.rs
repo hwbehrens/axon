@@ -1,6 +1,4 @@
-//! Replay / dedup / peer-scoped-correlation coverage for [`RequestBroker`].
-//!
-//! Split from `tests.rs` for file-length limits.
+//! Replay, deduplication, and peer-scoped correlation tests for [`RequestBroker`].
 
 use std::sync::Arc;
 use std::time::Duration;
