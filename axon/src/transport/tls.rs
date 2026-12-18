@@ -12,8 +12,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use tokio::sync::broadcast;
 use tracing::debug;
-use x509_parser::oid_registry::OID_SIG_ED25519;
-use x509_parser::prelude::*;
+use webpki::{EndEntityCert, Error as WebpkiError};
 
 use crate::identity::QuicCertificate;
 use crate::message::{AgentId, Envelope};
@@ -56,7 +55,7 @@ pub(crate) fn build_endpoint(
         .context("failed to extract certificate subject for mTLS")?;
     let mtls_verifier = PeerClientCertVerifier {
         expected_pubkeys: expected_pubkeys.clone(),
-        roots: vec![DistinguishedName::from(subject_dn)],
+        roots: vec![subject_dn],
         pair_request_tx: pair_request_tx.clone(),
         pair_request_seen: pair_request_seen.clone(),
     };
@@ -408,54 +407,45 @@ impl ClientCertVerifier for PeerClientCertVerifier {
 // Certificate helpers
 // ---------------------------------------------------------------------------
 
+/// Canonical RFC 8410 §4 DER prefix for an Ed25519 `SubjectPublicKeyInfo`:
+/// OID `1.3.101.112` (id-Ed25519), absent algorithm parameters, 0 unused bits,
+/// and a 32-byte raw public key (`12 + 32 = 44` bytes total).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, // SEQUENCE (42 bytes)
+    0x30, 0x05, // SEQUENCE (5 bytes) AlgorithmIdentifier (no parameters)
+    0x06, 0x03, 0x2b, 0x65, 0x70, // OID 1.3.101.112 (id-Ed25519)
+    0x03, 0x21, 0x00, // BIT STRING (33 bytes: 0 unused bits + 32-byte key)
+];
+
 pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<[u8; 32]> {
-    let (remaining, cert) = parse_x509_certificate(cert_der)
-        .map_err(|err| anyhow!("failed to parse certificate DER: {err}"))?;
-    if !remaining.is_empty() {
-        return Err(anyhow!(
-            "certificate DER contains {} unexpected trailing byte(s)",
-            remaining.len()
-        ));
-    }
+    let der = CertificateDer::from(cert_der);
+    let cert = EndEntityCert::try_from(&der).map_err(|err| match err {
+        WebpkiError::TrailingData(_) => {
+            anyhow!("certificate DER contains unexpected trailing bytes")
+        }
+        other => anyhow!("failed to parse certificate DER: {other:?}"),
+    })?;
 
-    let spki = cert.public_key();
-    if spki.algorithm.algorithm != OID_SIG_ED25519 {
+    let spki = cert.subject_public_key_info();
+    let spki_bytes = spki.as_ref();
+    if spki_bytes.len() != ED25519_SPKI_PREFIX.len() + 32
+        || !spki_bytes.starts_with(&ED25519_SPKI_PREFIX)
+    {
         return Err(anyhow!(
-            "unsupported certificate public-key algorithm {}; expected Ed25519 ({OID_SIG_ED25519})",
-            spki.algorithm.algorithm
-        ));
-    }
-    // RFC 8410 §3: Ed25519 AlgorithmIdentifier parameters MUST be absent,
-    // and the BIT STRING must contain zero unused trailing bits.
-    if spki.algorithm.parameters.is_some() {
-        return Err(anyhow!(
-            "Ed25519 certificate SPKI must not carry algorithm parameters"
-        ));
-    }
-    if spki.subject_public_key.unused_bits != 0 {
-        return Err(anyhow!(
-            "Ed25519 certificate SPKI BIT STRING has {} unused bits; expected 0",
-            spki.subject_public_key.unused_bits
-        ));
-    }
-
-    let key = spki.subject_public_key.data.as_ref();
-    if key.len() != 32 {
-        return Err(anyhow!(
-            "unexpected public key length {}; expected 32 bytes Ed25519",
-            key.len()
+            "unsupported or non-canonical certificate SPKI; expected RFC 8410 Ed25519 (OID 1.3.101.112, absent parameters, 0 unused bits, 32-byte key)"
         ));
     }
 
     let mut out = [0u8; 32];
-    out.copy_from_slice(key);
+    out.copy_from_slice(&spki_bytes[ED25519_SPKI_PREFIX.len()..]);
     Ok(out)
 }
 
-fn extract_subject_dn_from_cert_der(cert_der: &[u8]) -> Result<Vec<u8>> {
-    let (_remaining, cert) = parse_x509_certificate(cert_der)
-        .map_err(|err| anyhow!("failed to parse certificate DER: {err}"))?;
-    Ok(cert.tbs_certificate.subject.as_raw().to_vec())
+fn extract_subject_dn_from_cert_der(cert_der: &[u8]) -> Result<DistinguishedName> {
+    let der = CertificateDer::from(cert_der);
+    let cert = EndEntityCert::try_from(&der)
+        .map_err(|err| anyhow!("failed to parse certificate DER: {err:?}"))?;
+    Ok(DistinguishedName::in_sequence(cert.subject()))
 }
 
 pub(crate) fn derive_agent_id_from_pubkey_bytes(pubkey: &[u8]) -> String {

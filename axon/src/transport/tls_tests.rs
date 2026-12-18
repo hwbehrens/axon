@@ -387,3 +387,24 @@ fn unknown_peer_pair_request_emits_none_addr() {
     assert_eq!(first.agent_id, agent_id_string);
     assert_eq!(first.addr, None);
 }
+
+#[test]
+fn cert_pubkey_extraction_rejects_noncanonical_ed25519_spki() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
+    let identity = Identity::load_or_generate(&paths).expect("identity");
+    let cert = identity.make_quic_certificate().expect("cert");
+
+    // Flip the BIT STRING unused-bits byte (byte 11 of ED25519_SPKI_PREFIX)
+    // from 0x00 to 0x01 in-place inside the DER certificate and verify strict
+    // RFC 8410 SPKI validation rejects it.
+    let mut mutated = cert.cert_der.clone();
+    let spki_pos = mutated
+        .windows(ED25519_SPKI_PREFIX.len())
+        .position(|w| w == ED25519_SPKI_PREFIX)
+        .expect("locate Ed25519 SPKI prefix in cert DER");
+    mutated[spki_pos + ED25519_SPKI_PREFIX.len() - 1] = 0x01;
+    let err = extract_ed25519_pubkey_from_cert_der(&mutated)
+        .expect_err("non-zero BIT STRING unused bits must be rejected");
+    assert!(err.to_string().contains("Ed25519"), "err={err}");
+}

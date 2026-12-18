@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -5,18 +6,31 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair as RingKeyPair};
 use zeroize::Zeroizing;
 
 use crate::config::AxonPaths;
 use crate::message::AgentId;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Identity {
-    signing_key: SigningKey,
+    seed: Zeroizing<[u8; 32]>,
+    public_key: [u8; 32],
     agent_id: String,
     public_key_base64: String,
+}
+
+// Deliberately redact `seed` so private key material never leaks into logs or
+// panic output.
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity")
+            .field("agent_id", &self.agent_id)
+            .field("public_key_base64", &self.public_key_base64)
+            .finish_non_exhaustive()
+    }
 }
 
 // Deliberately not `Debug`: `key_der` holds the PKCS#8 private key and must
@@ -31,26 +45,27 @@ impl Identity {
     pub fn load_or_generate(paths: &AxonPaths) -> Result<Self> {
         paths.ensure_root_exists()?;
 
-        let signing_key = match load_existing_signing_key(&paths.identity_key)? {
-            Some(key) => key,
+        let seed = match load_existing_seed(&paths.identity_key)? {
+            Some(seed) => seed,
             None => {
                 let mut seed = Zeroizing::new([0u8; 32]);
-                getrandom::fill(&mut *seed)
-                    .map_err(|err| anyhow!("failed to gather randomness: {err}"))?;
-                let key = SigningKey::from_bytes(&seed);
+                SystemRandom::new()
+                    .fill(&mut *seed)
+                    .map_err(|_| anyhow!("failed to gather randomness"))?;
                 write_seed_as_base64(&paths.identity_key, &seed)?;
-                key
+                seed
             }
         };
 
-        let verifying = signing_key.verifying_key();
-        let pubkey_b64 = STANDARD.encode(verifying.to_bytes());
+        let public_key = derive_public_key_from_seed(&seed)?;
+        let pubkey_b64 = STANDARD.encode(public_key);
         sync_public_key_file(&paths.identity_pub, &pubkey_b64)?;
 
-        let agent_id = derive_agent_id(&verifying);
+        let agent_id = derive_agent_id(&public_key);
 
         Ok(Self {
-            signing_key,
+            seed,
+            public_key,
             agent_id,
             public_key_base64: pubkey_b64,
         })
@@ -64,14 +79,12 @@ impl Identity {
         &self.public_key_base64
     }
 
-    pub fn verifying_key(&self) -> VerifyingKey {
-        self.signing_key.verifying_key()
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.public_key
     }
 
     pub fn make_quic_certificate(&self) -> Result<QuicCertificate> {
-        let seed = Zeroizing::new(self.signing_key.to_bytes());
-        let public_key = self.signing_key.verifying_key().to_bytes();
-        let pkcs8 = Zeroizing::new(ed25519_pkcs8_v2(&seed, &public_key));
+        let pkcs8 = Zeroizing::new(ed25519_pkcs8_v2(&self.seed, &self.public_key));
 
         // Borrow `pkcs8` directly so no unzeroized heap copy of the private
         // key DER is allocated for rcgen.
@@ -187,7 +200,7 @@ fn open_regular_key_file(path: &Path) -> Result<KeyFileOpen> {
     Ok(KeyFileOpen::Opened(file))
 }
 
-fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
+fn load_existing_seed(path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
     let file = match open_regular_key_file(path)? {
         KeyFileOpen::Missing => return Ok(None),
         KeyFileOpen::NonRegular => {
@@ -224,7 +237,18 @@ fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
         )
     })?;
     let seed = decode_seed_from_base64_text(text, path)?;
-    Ok(Some(SigningKey::from_bytes(&seed)))
+    Ok(Some(seed))
+}
+
+fn derive_public_key_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(seed)
+        .map_err(|_| anyhow!("failed to derive Ed25519 public key from seed"))?;
+    let bytes: [u8; 32] = key_pair
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| anyhow!("unexpected Ed25519 public key length"))?;
+    Ok(bytes)
 }
 
 /// Ensure `identity.pub` holds `pubkey_b64` without following symlinks or
@@ -310,8 +334,8 @@ fn create_private_key_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// PKCS#8 v2 (RFC 8410) wrapping of Ed25519 seed + public key.
-/// Needed so rcgen/x509-parser can extract the public key from the DER.
+/// PKCS#8 v2 (RFC 8410) wrapping of Ed25519 seed + public key for `rcgen` /
+/// `rustls`.
 fn ed25519_pkcs8_v2(seed: &[u8; 32], public_key: &[u8; 32]) -> Vec<u8> {
     let mut der = Vec::with_capacity(85);
     der.extend_from_slice(&[
@@ -331,9 +355,9 @@ fn ed25519_pkcs8_v2(seed: &[u8; 32], public_key: &[u8; 32]) -> Vec<u8> {
     der
 }
 
-pub fn derive_agent_id(verifying_key: &VerifyingKey) -> String {
-    AgentId::from_pubkey_bytes(&verifying_key.to_bytes())
-        .expect("Ed25519 verifying keys are exactly 32 bytes")
+pub fn derive_agent_id(public_key: &[u8; 32]) -> String {
+    AgentId::from_pubkey_bytes(public_key)
+        .expect("Ed25519 public keys are exactly 32 bytes")
         .to_string()
 }
 
