@@ -227,11 +227,17 @@ impl IpcServer {
         let Some(client) = client else {
             return Err(RequestEventError::Disconnected);
         };
-        if client.tx.try_send(line).is_err() {
-            self.close_client(client_id).await;
-            return Err(RequestEventError::QueueOverflow);
+        match client.tx.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.close_client(client_id).await;
+                Err(RequestEventError::Disconnected)
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.close_client(client_id).await;
+                Err(RequestEventError::QueueOverflow)
+            }
         }
-        Ok(())
     }
 
     pub async fn broadcast_inbound(&self, envelope: &Envelope) -> Result<()> {

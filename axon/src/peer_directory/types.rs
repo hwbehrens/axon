@@ -102,6 +102,9 @@ impl PeerLocator {
             bail!("peer locator cannot be empty");
         }
         if let Ok(addr) = input.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                bail!("peer locator port must be non-zero");
+            }
             return Ok(Self::Socket(addr));
         }
         let (host, port) = input

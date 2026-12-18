@@ -55,14 +55,14 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
 
     let mut kept = Vec::with_capacity(peers.len());
     let mut truncated = false;
-    for mut peer in peers {
+    'peers: for mut peer in peers {
         // Drop this peer's least valuable fields until it fits the budget.
         loop {
             let encoded = match serde_json::to_string(&peer) {
                 Ok(encoded) => encoded,
                 Err(_) => {
                     truncated = true;
-                    break;
+                    break 'peers;
                 }
             };
             // `used` already counts the empty array's two framing bytes, so
@@ -81,8 +81,9 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
             } else if peer.display_name.is_some() {
                 peer.display_name = None;
             } else {
-                // Cannot fit even bare: omit the peer from the listing.
-                break;
+                // Strict prefix semantics: once a bare peer cannot fit, stop
+                // scanning so trailing peers cannot leapfrog an omitted peer.
+                break 'peers;
             }
         }
     }

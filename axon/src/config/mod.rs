@@ -158,6 +158,11 @@ impl PersistedConfig {
                 "port 0 is not valid; QUIC requires a non-zero port for peer connections"
             );
         }
+        if let Some(addr) = &self.advertise_addr {
+            crate::peer_directory::PeerLocator::parse(addr).with_context(|| {
+                format!("invalid advertise_addr '{addr}'; expected host:port or ip:port")
+            })?;
+        }
         Ok(())
     }
 }

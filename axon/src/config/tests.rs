@@ -340,3 +340,27 @@ fn resolve_root_enforces_override_env_and_home_precedence() {
     assert!(AxonPaths::resolve_root(None, None, None).is_err());
     assert!(AxonPaths::resolve_root(None, Some("  "), Some("")).is_err());
 }
+
+#[test]
+fn persisted_config_validate_rejects_invalid_advertise_addr() {
+    let bad = PersistedConfig {
+        name: None,
+        port: None,
+        advertise_addr: Some("not-a-valid-locator".to_string()),
+    };
+    assert!(bad.validate().is_err());
+
+    let port_zero = PersistedConfig {
+        name: None,
+        port: None,
+        advertise_addr: Some("127.0.0.1:0".to_string()),
+    };
+    assert!(port_zero.validate().is_err());
+
+    let valid = PersistedConfig {
+        name: None,
+        port: None,
+        advertise_addr: Some("alice.tailnet:7100".to_string()),
+    };
+    assert!(valid.validate().is_ok());
+}

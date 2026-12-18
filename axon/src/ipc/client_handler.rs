@@ -172,7 +172,13 @@ pub(super) async fn handle_client(
                 }
                 break; // Close connection — command boundary was restored above
             }
-            ReadLineOutcome::Eof | ReadLineOutcome::IncompleteEof => break,
+            ReadLineOutcome::Eof => {
+                // Flush any error replies already queued before the client
+                // half-closed its write side (shutdown(SHUT_WR)).
+                writer_close_mode = WriterCloseMode::FlushQueued;
+                break;
+            }
+            ReadLineOutcome::IncompleteEof => break,
             ReadLineOutcome::Line => {}
         }
         let line = match std::str::from_utf8(&buf) {

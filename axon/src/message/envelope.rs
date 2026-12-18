@@ -347,6 +347,23 @@ impl Envelope {
         Ok(())
     }
 
+    /// Compact `payload` when it contains literal line breaks (`\n` or `\r`).
+    ///
+    /// `spec/WIRE_FORMAT.md` §6.1 allows pretty-printed JSON on the QUIC wire,
+    /// while `spec/IPC.md` §2 mandates newline-delimited JSON lines. Because
+    /// `Box<RawValue>` preserves source whitespace verbatim, compacting on
+    /// wire ingress ensures pretty-printed peer payloads never split IPC
+    /// frames while staying zero-cost (one byte scan) for already-compact JSON.
+    pub fn compact_payload(&mut self) -> Result<()> {
+        let raw = self.payload.get();
+        if !raw.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Ok(());
+        }
+        let parsed: Value = serde_json::from_str(raw)?;
+        self.payload = Self::raw_json(&parsed);
+        Ok(())
+    }
+
     /// Serialize for QUIC wire transport without cloning the payload.
     ///
     /// The wire format carries only `id`, `kind`, `payload`, and optional
@@ -397,7 +414,8 @@ pub fn decode(data: &[u8]) -> Result<Envelope> {
             data.len()
         );
     }
-    let envelope: Envelope = serde_json::from_slice(data)?;
+    let mut envelope: Envelope = serde_json::from_slice(data)?;
+    envelope.compact_payload()?;
     Ok(envelope)
 }
 

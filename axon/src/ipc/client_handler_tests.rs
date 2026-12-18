@@ -163,3 +163,17 @@ fn req_id_bound_is_small_enough_to_keep_error_replies_frameable() {
         "an error reply with a maximum-size echo must always fit the frame"
     );
 }
+
+#[tokio::test]
+async fn half_close_after_invalid_command_flushes_queued_error_reply() {
+    let mut client = spawn_client().await;
+    client.send("{not-valid-json").await;
+    // Half-close write side immediately (EOF on server reader) while keeping
+    // the read side open to receive the queued invalid_command reply.
+    client.socket.shutdown().await.expect("shutdown write half");
+
+    let reply = client.read_reply().await;
+    let decoded: Value = serde_json::from_str(&reply).expect("flushed JSON error reply");
+    assert_eq!(decoded["ok"], false);
+    assert_eq!(decoded["error"], "invalid_command");
+}

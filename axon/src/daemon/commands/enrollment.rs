@@ -15,7 +15,7 @@ use tracing::warn;
 
 use crate::ipc::{DaemonReply, IpcErrorCode};
 use crate::message::AgentId;
-use crate::peer_directory::{PeerIdentity, PeerLocator};
+use crate::peer_directory::PeerIdentity;
 use crate::peer_token;
 
 use super::{CommandFailure, DaemonContext, directory_failure, error_reply};
@@ -133,11 +133,9 @@ async fn add_peer(
             let decoded = peer_token::decode(&token).map_err(|err| {
                 CommandFailure::new(IpcErrorCode::InvalidCommand, err.to_string())
             })?;
-            let locator = PeerLocator::parse(&decoded.addr).map_err(|err| {
+            let identity = PeerIdentity::from_public_key(&decoded.pubkey).map_err(|err| {
                 CommandFailure::new(IpcErrorCode::InvalidCommand, err.to_string())
             })?;
-            let identity = PeerIdentity::from_parts(decoded.agent_id, &decoded.pubkey)
-                .map_err(|err| CommandFailure::new(IpcErrorCode::PeerConflict, err.to_string()))?;
             if identity.agent_id() == &ctx.local_agent_id {
                 return Err(CommandFailure::new(
                     IpcErrorCode::SelfSend,
@@ -145,7 +143,7 @@ async fn add_peer(
                 ));
             }
             ctx.directory
-                .enroll(identity, vec![locator])
+                .enroll(identity, vec![decoded.locator])
                 .await
                 .map(|identity| identity.agent_id().clone())
                 .map_err(directory_failure)

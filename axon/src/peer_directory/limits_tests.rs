@@ -406,3 +406,16 @@ async fn candidate_refresh_at_observation_capacity_still_updates_liveness() {
         .expect("candidate");
     assert_eq!(candidate.observations.len(), MAX_OBSERVATIONS_PER_PEER);
 }
+
+#[test]
+fn locator_parse_rejects_port_zero_for_ip_literals_and_hostnames() {
+    for invalid in ["127.0.0.1:0", "[::1]:0", "example.com:0"] {
+        let err = PeerLocator::parse(invalid).expect_err("port 0 must be rejected");
+        assert!(
+            err.to_string().contains("non-zero"),
+            "unexpected error for {invalid}: {err}"
+        );
+    }
+    assert!(PeerLocator::parse("127.0.0.1:7100").is_ok());
+    assert!(PeerLocator::parse("[::1]:7100").is_ok());
+}

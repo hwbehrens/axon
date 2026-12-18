@@ -216,6 +216,9 @@ pub(crate) async fn send_request(
         SendError::ambiguous(anyhow::Error::new(err).context("failed to decode response envelope"))
     })?;
     response
+        .compact_payload()
+        .map_err(|err| SendError::ambiguous(err.context("failed to compact response payload")))?;
+    response
         .validate()
         .map_err(|err| SendError::ambiguous(err.context("response envelope failed validation")))?;
     validate_bidi_response(&response, request_id).map_err(SendError::ambiguous)?;
@@ -371,6 +374,10 @@ async fn handle_uni_stream(
     match timeout(ctx.inbound_read_timeout, read_framed(&mut recv)).await {
         Ok(Ok(bytes)) => match serde_json::from_slice::<Envelope>(&bytes) {
             Ok(mut envelope) => {
+                if let Err(err) = envelope.compact_payload() {
+                    debug!(error = %err, "dropping uni envelope with invalid payload");
+                    return;
+                }
                 overwrite_authenticated_identity(&mut envelope, peer_id, &ctx.local_agent_id);
                 if !envelope.kind.is_allowed_on_unidirectional() {
                     debug!(kind = %envelope.kind, "dropping kind that is invalid on uni stream");
@@ -463,7 +470,13 @@ async fn handle_bidi_stream(
 ) {
     let mut request = match timeout(ctx.inbound_read_timeout, read_framed(&mut recv)).await {
         Ok(Ok(bytes)) => match serde_json::from_slice::<Envelope>(&bytes) {
-            Ok(r) => r,
+            Ok(mut r) => {
+                if let Err(err) = r.compact_payload() {
+                    warn!(error = %err, peer = %peer_id, "dropping bidi envelope with invalid payload");
+                    return;
+                }
+                r
+            }
             Err(err) => {
                 warn!(
                     error = %bounded_malformed_reason(&err),

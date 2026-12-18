@@ -38,6 +38,11 @@ pub enum EncodeLineError {
 pub fn encode_reply_line(reply: &DaemonReply) -> Result<Arc<str>, EncodeLineError> {
     let serialized =
         serde_json::to_string(reply).map_err(|err| EncodeLineError::Serialize(err.to_string()))?;
+    if serialized.as_bytes().contains(&b'\n') {
+        return Err(EncodeLineError::Serialize(
+            "encoded IPC reply contains embedded newline".to_string(),
+        ));
+    }
     if serialized.len() + 1 > MAX_IPC_LINE_LENGTH {
         return Err(EncodeLineError::TooLarge(serialized.len() + 1));
     }
