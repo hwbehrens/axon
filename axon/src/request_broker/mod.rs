@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+//! Inbound request ownership: single connection-bound IPC handler lease,
+//! peer-scoped pending request correlation, daemon-answered `describe`
+//! manifests, reply framing admission, and bounded completion tombstones.
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,48 +10,88 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
+use crate::ipc::{DaemonReply, MAX_REQ_ID_BYTES, encode_reply_line};
 use crate::manifest::Manifest;
-use crate::message::{AgentId, Envelope, MessageKind};
-
-mod completed_cache;
-mod describe;
-mod reply_admission;
-
-use completed_cache::CompletedCache;
+use crate::message::{AgentId, Envelope, MAX_MESSAGE_SIZE, MessageKind};
 
 pub const MAX_PENDING_REQUESTS: usize = 1024;
+const MAX_COMPLETED_CACHE_ENTRIES: usize = 256;
+const MAX_COMPLETED_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct RequestDelivery {
     pub client_id: u64,
     pub request_id: Uuid,
     request: Arc<Envelope>,
-    /// Peer-scoped correlation key matching the pending entry for this
-    /// delivery; used to remove exactly this request on timeout.
     key: RequestKey,
     response: oneshot::Receiver<Envelope>,
 }
 
 /// Correlation key scoped to the authenticated remote peer.
 ///
-/// A request UUID is chosen by the remote side, so two peers can present
-/// the same UUID. Pending entries and cached terminal responses are keyed
-/// by `(peer, uuid)` so one peer's cached outcome can never be replayed to
-/// — or satisfied by a stale reply for — another peer's exchange.
+/// Request UUIDs are chosen by the remote side, so two peers can present the
+/// same UUID. Pending entries and cached terminal responses are keyed by
+/// `(peer, uuid)` so one peer's outcome can never be replayed to or satisfied
+/// by another peer's exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct RequestKey {
+struct RequestKey {
     peer: AgentId,
     id: Uuid,
 }
 
 impl RequestKey {
-    /// Derive the key from an inbound envelope. `from` is overwritten with
-    /// TLS-derived identity before broker entry, so it is authoritative.
     fn of(envelope: &Envelope) -> Option<Self> {
         envelope.from.as_ref().map(|peer| Self {
             peer: peer.clone(),
             id: envelope.id,
         })
+    }
+}
+
+#[derive(Debug)]
+struct CompletedResponse {
+    key: RequestKey,
+    response: Envelope,
+    wire_bytes: usize,
+}
+
+/// Bounded cache of completed terminal outcomes so transport-level retries
+/// replay the recorded outcome without re-executing application side effects.
+#[derive(Debug, Default)]
+struct CompletedCache {
+    queue: VecDeque<CompletedResponse>,
+    total_bytes: usize,
+}
+
+impl CompletedCache {
+    fn remember(&mut self, key: RequestKey, response: Envelope) {
+        let wire_bytes = serde_json::to_vec(&response)
+            .map(|bytes| bytes.len())
+            .unwrap_or(0);
+        if wire_bytes > MAX_COMPLETED_CACHE_BYTES {
+            return;
+        }
+        while self.total_bytes + wire_bytes > MAX_COMPLETED_CACHE_BYTES
+            || self.queue.len() >= MAX_COMPLETED_CACHE_ENTRIES
+        {
+            let Some(evicted) = self.queue.pop_front() else {
+                break;
+            };
+            self.total_bytes -= evicted.wire_bytes;
+        }
+        self.total_bytes += wire_bytes;
+        self.queue.push_back(CompletedResponse {
+            key,
+            response,
+            wire_bytes,
+        });
+    }
+
+    fn replay(&self, key: &RequestKey) -> Option<Envelope> {
+        self.queue
+            .iter()
+            .find(|entry| &entry.key == key)
+            .map(|entry| entry.response.clone())
     }
 }
 
@@ -78,8 +122,7 @@ pub struct RequestBroker {
 struct BrokerState {
     handler: Option<u64>,
     /// Capability manifest published by the handler at `serve` time. Answered
-    /// by the broker itself for inbound `describe` requests; cleared with the
-    /// lease. A claim only — never an authority input.
+    /// directly for inbound `describe` requests and cleared with the lease.
     manifest: Option<Arc<Manifest>>,
     pending: HashMap<RequestKey, PendingRequest>,
     completed: CompletedCache,
@@ -139,10 +182,8 @@ impl RequestBroker {
         }
     }
 
-    /// Atomically acquire the handler lease and publish (or clear) the
-    /// application's capability manifest. Registering without a manifest is
-    /// valid — the daemon then answers `describe` with an explicit
-    /// `no_manifest` error instead of waking the handler.
+    /// Atomically acquire (or refresh) the single handler lease and published
+    /// capability manifest.
     pub async fn register(
         &self,
         client_id: u64,
@@ -156,7 +197,6 @@ impl RequestBroker {
                 Ok(())
             }
             Some(owner) if owner == client_id => {
-                // Idempotent re-serve refreshes the published manifest.
                 state.manifest = manifest.map(Arc::new);
                 Ok(())
             }
@@ -174,21 +214,14 @@ impl RequestBroker {
                 false,
             ));
         };
-        // `describe` is answered by the broker itself from the handler's
-        // registered manifest — never delivered to the handler, never
-        // tombstoned (it has no side effects, so a fresh answer is always
-        // correct even across manifest refreshes).
+        // `describe` is answered directly from the registered manifest without
+        // waking the handler or entering the tombstone cache (side-effect free).
         if request.kind == MessageKind::Describe {
             let manifest = state.manifest.clone();
             return BeginRequest::Respond(self.describe_response(manifest.as_deref(), &request));
         }
-        // A cached terminal response answers any redelivery of the same
-        // (peer, request UUID) pair. This runs BEFORE the handler lookup so
-        // that (a) a retried exchange after handler loss replays the recorded
-        // outcome instead of reporting `unhandled`, and (b) a swept-orphaned
-        // request is never re-delivered — its key is tombstoned, so a stale
-        // handler's late `reply` can only ever hit RequestNotFound and can
-        // never satisfy a newer delivery.
+        // Replay cached terminal outcomes before handler lookup so retries
+        // after handler disconnect or orphan sweep never trigger re-delivery.
         if let Some(replay) = state.completed.replay(&key) {
             return BeginRequest::Respond(replay);
         }
@@ -203,11 +236,7 @@ impl RequestBroker {
                 false,
             ));
         };
-        // Awaited tasks can be cancelled mid-flight (QUIC connection loss),
-        // orphaning their entries: nothing is left to observe the deadline.
-        // Sweep expired orphans lazily so cancellation cannot exhaust the
-        // map; their terminal timeout is tombstoned so a peer-level retry of
-        // the same envelope receives it rather than a fresh delivery.
+        // Lazily sweep orphaned entries left behind by cancelled QUIC tasks.
         state.complete_matching(
             |pending| pending.inserted_at.elapsed() > pending_ttl,
             |pending_req| {
@@ -219,11 +248,8 @@ impl RequestBroker {
                 )
             },
         );
-        // The sweep above may have just tombstoned an earlier attempt of
-        // THIS request key. Without this recheck a same-call retry would
-        // fall through to a fresh delivery that the stale attempt's late
-        // `reply` could satisfy — the exact conflation tombstones exist to
-        // prevent.
+        // Recheck tombstones in case the sweep above just expired an earlier
+        // attempt of THIS key.
         if let Some(replay) = state.completed.replay(&key) {
             return BeginRequest::Respond(replay);
         }
@@ -235,7 +261,6 @@ impl RequestBroker {
                 true,
             ));
         }
-
         if state.pending.len() >= MAX_PENDING_REQUESTS {
             return BeginRequest::Respond(self.error_response(
                 &request,
@@ -263,11 +288,7 @@ impl RequestBroker {
         })
     }
 
-    pub async fn await_response(
-        &self,
-        delivery: RequestDelivery,
-        deadline: std::time::Duration,
-    ) -> Envelope {
+    pub async fn await_response(&self, delivery: RequestDelivery, deadline: Duration) -> Envelope {
         match tokio::time::timeout(deadline, delivery.response).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => self.error_response(
@@ -279,8 +300,8 @@ impl RequestBroker {
             Err(_) => {
                 let mut state = self.state.lock().await;
                 // A reply can land after the deadline fires but before this
-                // branch locks; return the recorded outcome instead of a
-                // timeout that would diverge requester and handler.
+                // branch acquires the lock; return the recorded outcome so
+                // requester and handler never diverge.
                 if let Some(recorded) = state.completed.replay(&delivery.key) {
                     return recorded;
                 }
@@ -297,13 +318,6 @@ impl RequestBroker {
     }
 
     /// Resolve a pending inbound request on behalf of the handler.
-    ///
-    /// Requests are correlated per authenticated remote peer, so
-    /// `request_id` alone can be ambiguous when two peers present the same
-    /// UUID. Supply `peer` (the `from` identity delivered with the request)
-    /// whenever the caller knows it; without it, an ID matching multiple
-    /// pending requests fails with [`BrokerError::AmbiguousRequest`] rather
-    /// than replying to an arbitrarily chosen peer.
     pub async fn reply(
         &self,
         client_id: u64,
@@ -319,9 +333,6 @@ impl RequestBroker {
         if !payload.is_object() {
             return Err(BrokerError::InvalidPayload);
         }
-        // Resolve candidates scoped by owning handler and (when supplied) the
-        // requesting peer; UUID collisions across peers must never conflate
-        // exchanges.
         let mut candidates: Vec<RequestKey> = state
             .pending
             .iter()
@@ -343,11 +354,10 @@ impl RequestBroker {
             .ok_or(BrokerError::RequestNotFound)?;
         let response =
             Envelope::response_to(&pending.request, self.local_agent_id.clone(), kind, payload);
-        // Reject BEFORE consuming the pending entry: a response the
-        // requester's daemon cannot frame as its `send` reply would fail
-        // after the handler was already acked. A rejected reply leaves the
-        // request pending so the handler can send a smaller one.
-        if !reply_admission::admits(pending.request.id, &response) {
+        // Validate against both wire and requester-side IPC framing BEFORE
+        // consuming the pending entry so the handler can retry with a smaller
+        // payload if rejected.
+        if !admits_reply_frame(pending.request.id, &response) {
             return Err(BrokerError::InvalidPayload);
         }
         match state.complete(&key, response) {
@@ -399,8 +409,7 @@ impl RequestBroker {
     }
 
     /// Drop the handler lease and pending requests for clients that are no
-    /// longer connected. Used to reconcile broker state when IPC disconnect
-    /// notifications are lost (broadcast lag).
+    /// longer connected (used to recover after lagged disconnect notifications).
     pub async fn reconcile_clients(&self, live_clients: &HashSet<u64>) {
         let mut state = self.state.lock().await;
         if let Some(holder) = state.handler
@@ -426,6 +435,35 @@ impl RequestBroker {
         self.state.lock().await.pending.len()
     }
 
+    fn describe_response(&self, manifest: Option<&Manifest>, request: &Envelope) -> Envelope {
+        let Some(manifest) = manifest else {
+            return self.error_response(
+                request,
+                "no_manifest",
+                "no capability manifest registered; the application handler has not published one (serve with a manifest to publish it)",
+                false,
+            );
+        };
+        let payload = manifest
+            .to_payload_value()
+            .unwrap_or_else(|_| json!({"services": []}));
+        let response = Envelope::response_to(
+            request,
+            self.local_agent_id.clone(),
+            MessageKind::Response,
+            payload,
+        );
+        match response.wire_encode() {
+            Ok(bytes) if bytes.len() <= MAX_MESSAGE_SIZE as usize => response,
+            _ => self.error_response(
+                request,
+                "manifest_too_large",
+                "registered capability manifest exceeds the wire limit",
+                false,
+            ),
+        }
+    }
+
     fn error_response(
         &self,
         request: &Envelope,
@@ -447,6 +485,26 @@ impl RequestBroker {
     }
 }
 
+/// True when `response` fits both the QUIC wire frame (`MAX_MESSAGE_SIZE`) and
+/// the requester daemon's `DaemonReply::SendOk` IPC line, reserving the
+/// worst-case JSON-escaped `req_id` (`MAX_REQ_ID_BYTES` × 6 bytes for `\u0000`).
+fn admits_reply_frame(msg_id: Uuid, response: &Envelope) -> bool {
+    let wire_fits = response
+        .wire_encode()
+        .is_ok_and(|bytes| bytes.len() <= MAX_MESSAGE_SIZE as usize);
+    if !wire_fits {
+        return false;
+    }
+    let worst_case_req_id = "\u{0}".repeat(MAX_REQ_ID_BYTES);
+    let send_reply = DaemonReply::SendOk {
+        ok: true,
+        msg_id,
+        req_id: Some(worst_case_req_id),
+        response: Some(response.clone()),
+    };
+    encode_reply_line(&send_reply).is_ok()
+}
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -454,3 +512,7 @@ mod tests;
 #[cfg(test)]
 #[path = "replay_tests.rs"]
 mod replay_tests;
+
+#[cfg(test)]
+#[path = "describe_tests.rs"]
+mod describe_tests;

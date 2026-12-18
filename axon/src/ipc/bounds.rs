@@ -21,12 +21,12 @@ use super::protocol::{
 /// The complete listing is returned unchanged when it fits. Otherwise
 /// advisory detail is dropped from each peer in order of decreasing value
 /// (manifest service ids, then locators, then display names) and whole
-/// trailing peers are omitted; the bounding constructor returns
-/// [`DaemonReply::PeersBounded`] with an explicit `truncated` marker.
+/// trailing peers are omitted with `truncated: true`.
 pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> DaemonReply {
     let complete = DaemonReply::Peers {
         ok: true,
         peers: peers.clone(),
+        truncated: false,
         req_id: req_id.clone(),
     };
     if encode_reply_line(&complete).is_ok() {
@@ -36,7 +36,7 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
     // `encode_reply_line` permits a body of MAX-1 bytes: the trailing
     // newline is the last byte of the frame.
     let budget = MAX_IPC_LINE_LENGTH - 1;
-    let mut used = match serde_json::to_string(&DaemonReply::PeersBounded {
+    let mut used = match serde_json::to_string(&DaemonReply::Peers {
         ok: true,
         peers: Vec::new(),
         truncated: true,
@@ -87,7 +87,7 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
         }
     }
 
-    DaemonReply::PeersBounded {
+    DaemonReply::Peers {
         ok: true,
         peers: kept,
         truncated,
@@ -98,7 +98,7 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
 /// The always-fitting fallback for [`bounded_peers_reply`]; the echo is
 /// dropped because it is the only unbounded field.
 fn minimal_peers_reply() -> DaemonReply {
-    DaemonReply::PeersBounded {
+    DaemonReply::Peers {
         ok: true,
         peers: Vec::new(),
         truncated: true,

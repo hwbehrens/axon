@@ -307,18 +307,10 @@ pub enum DaemonReply {
     Peers {
         ok: bool,
         peers: Vec<PeerSummary>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        req_id: Option<String>,
-    },
-    /// `peers` reply bounded to the framed line limit by
-    /// [`crate::ipc::bounded_peers_reply`]. Same JSON shape as
-    /// [`DaemonReply::Peers`] plus an explicit `truncated` marker: advisory
-    /// fields or trailing peers were omitted, never silently. A distinct
-    /// variant keeps `DaemonReply::Peers` construction source-compatible for
-    /// existing consumers.
-    PeersBounded {
-        ok: bool,
-        peers: Vec<PeerSummary>,
+        /// `true` when advisory detail or trailing peers were omitted to keep
+        /// the reply within one framed IPC line (`bounded_peers_reply`).
+        /// Omitted on the wire when false.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
@@ -407,7 +399,6 @@ impl DaemonReply {
         match self {
             Self::SendOk { req_id, .. }
             | Self::Peers { req_id, .. }
-            | Self::PeersBounded { req_id, .. }
             | Self::Status { req_id, .. }
             | Self::Whoami { req_id, .. }
             | Self::PeerChanged { req_id, .. }

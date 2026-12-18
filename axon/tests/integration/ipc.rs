@@ -31,6 +31,7 @@ async fn ipc_send_command_roundtrip() {
             &DaemonReply::Peers {
                 ok: true,
                 peers: vec![],
+                truncated: false,
                 req_id: None,
             },
         )

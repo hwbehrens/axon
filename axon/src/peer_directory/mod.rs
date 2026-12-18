@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use tokio::sync::{Mutex as SaveMutex, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
 
 use crate::message::AgentId;
 use state::{CandidatePeer, DirectoryState, EnrolledPeer, LiveObservation};
@@ -22,8 +24,6 @@ pub use types::{
     DialTarget, DirectoryError, ObservationId, ObservationSource, ObserveOutcome, PeerIdentity,
     PeerLocator, PeerObservation, PeerTrust, PeerView,
 };
-
-use self::persistence::PersistPlan;
 
 pub const MAX_ENROLLED_PEERS: usize = 256;
 pub const MAX_CANDIDATE_PEERS: usize = 256;
@@ -288,6 +288,86 @@ impl PeerDirectory {
     pub async fn list(&self) -> Vec<PeerView> {
         self.state.read().await.views()
     }
+
+    // -----------------------------------------------------------------------
+    // Serialized lock-free persistence transactions
+    // -----------------------------------------------------------------------
+
+    /// Commit a persistent edit through a detached transaction worker so caller
+    /// cancellation cannot leave disk and memory divergent.
+    async fn commit_persistent<T>(
+        &self,
+        build: impl FnOnce(&DirectoryState) -> Result<PersistPlan<T>, DirectoryError> + Send + 'static,
+    ) -> Result<T, DirectoryError>
+    where
+        T: Send + 'static,
+    {
+        self.spawn_persistent_edit(build).await.map_err(|err| {
+            DirectoryError::Persist(anyhow!("peer-directory transaction worker failed: {err}"))
+        })?
+    }
+
+    /// Spawn the transaction worker without awaiting it (exposed for tests
+    /// verifying that detached commits complete).
+    fn spawn_persistent_edit<T>(
+        &self,
+        build: impl FnOnce(&DirectoryState) -> Result<PersistPlan<T>, DirectoryError> + Send + 'static,
+    ) -> JoinHandle<Result<T, DirectoryError>>
+    where
+        T: Send + 'static,
+    {
+        let directory = self.clone();
+        tokio::spawn(async move {
+            let result = directory.run_persistent_edit(build).await;
+            if let Err(err) = &result {
+                debug!(error = %err, "peer-directory persistent edit did not commit");
+            }
+            result
+        })
+    }
+
+    /// Run one persistent edit as a serialized transaction.
+    ///
+    /// Lock ordering is strictly `save_lock -> state` and disk I/O runs between
+    /// the read-lock snapshot and the write-lock delta apply (never under the
+    /// state lock), so a stalled save never blocks `dial_targets` or `observe`,
+    /// while serialized commits guarantee snapshot and apply never race.
+    async fn run_persistent_edit<T>(
+        &self,
+        build: impl FnOnce(&DirectoryState) -> Result<PersistPlan<T>, DirectoryError>,
+    ) -> Result<T, DirectoryError> {
+        let _gate = self.save_lock.lock().await;
+        let plan = {
+            let state = self.state.read().await;
+            build(&state)?
+        };
+        let durable = self
+            .store
+            .save(plan.saved_state.stored_peers())
+            .await
+            .map_err(DirectoryError::Persist)?;
+        let mut state = self.state.write().await;
+        (plan.apply)(&mut state);
+        let pins = state.pinning_snapshot();
+        drop(state);
+        self.pins.replace(pins);
+        if !durable {
+            warn!(
+                durable = false,
+                "peer-directory edit committed with uncertain durability: content is live but the store rename may not survive a crash"
+            );
+        }
+        Ok(plan.value)
+    }
+}
+
+/// Validated persistent edit built against a read snapshot of directory state:
+/// `saved_state` is serialized to disk, and `apply` puts the delta onto live
+/// state so concurrent ephemeral observations are never clobbered.
+struct PersistPlan<T> {
+    saved_state: DirectoryState,
+    apply: Box<dyn FnOnce(&mut DirectoryState) + Send>,
+    value: T,
 }
 
 /// Promotion plan: candidate -> enrolled, keeping the candidate's CURRENT
@@ -402,11 +482,8 @@ fn enroll_plan(
 /// Revocation plan. The apply step removes the record's ENTIRE observation
 /// set at commit time — the snapshot IDs plus any observation a concurrent
 /// `observe` landed on the still-enrolled record between snapshot and
-/// commit. Cleaning only the snapshot set (the round-six behavior) orphaned
-/// those raced-in IDs in `observation_index`: entries whose agent no longer
-/// has a record, invisible to expiry, leaking forever. Observations that
-/// arrive AFTER the commit are legitimate post-revocation discovery: they
-/// create a fresh candidate.
+/// commit — so `observation_index` stays ghost-free. Observations arriving
+/// after commit are legitimate post-revocation discovery candidates.
 fn remove_peer_plan(
     current: &DirectoryState,
     agent_id: &AgentId,
@@ -439,9 +516,6 @@ fn remove_peer_plan(
         value: removed.identity,
     })
 }
-
-#[path = "persistence.rs"]
-mod persistence;
 
 #[cfg(test)]
 #[path = "tests.rs"]

@@ -162,6 +162,7 @@ fn ipc_peers_response_uses_agent_id_field() {
             display_name: None,
             services: None,
         }],
+        truncated: false,
         req_id: None,
     };
 
