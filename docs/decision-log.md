@@ -1,7 +1,5 @@
 # Decision Log
 
-Status: Normative
-
 ## Format
 
 Each entry: ID, date, subsystem, one-paragraph summary covering motivation, decision, and impact.
@@ -10,6 +8,7 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 
 | ID | Date | Subsystem | Title |
 |---|---|---|---|
+| DEC-035 | 2026-12-18 | repo, docs, ci | Right-size agent plumbing and ceremony: retire rubrics/prompts/plans/agent-index/llms.txt/nested AGENTS and score/line-count CI gates; keep invariants in Rust module docs |
 | DEC-034 | 2026-12-18 | fuzz, transport, discovery, request_broker, peer_directory, daemon, identity, config, doctor, deps | Re-audit & RustSec closure: canonical fuzz roundtrip, single-encode sends, budget-first mDNS eviction, fail-closed pairing limiter, TaskTracker shutdown lock retention, local-file hardening parity, and Dec 2026 RustSec advisory clearance |
 | DEC-033 | 2026-12-18 | transport, message, ipc, request_broker, identity, peer_directory, discovery, daemon, cli | Parallel-audit hardening: pre-auth handshake timeout & bounded pairing limiter, Ed25519 SPKI OID check, wire payload compaction, pre-slot wire encoding, live-receiver broker timeout linearization, complete zeroize, and Tokio fs/process removal |
 | DEC-032 | 2026-12-18 | repo, transport, peer_directory, request_broker, ipc, cli, identity | Pragmatic cohesion pass: 1,000-line monolith guardrail, O(1) CoW epochs, zero-copy wire encoding, sized Tokio runtimes, zeroized private keys, typed CLI replies |
@@ -48,6 +47,12 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 ---
 
 ## Entries
+
+### DEC-035: Right-size agent plumbing and ceremony (supersedes DEC-010 and DEC-011)
+
+Date: 2026-12-18 | Subsystem: repo, docs, ci
+
+The repository had accumulated ~2,400 lines of agent-scaffolding artifacts originally built to guide weaker models: `rubrics/` (6 files for `**Score: NN/100**` self-grading), `prompts/` (3 generic review scripts), `plans/` (2 archived/completed plans), `docs/agent-index.json` (404-line hand-maintained file map), `llms.txt`, 12 nested `axon/src/*/AGENTS.md` files, a 57-line stale PR checklist, and CI jobs checking PR self-assessment scores (`check-score`) and `.rs` line counts (`file-length`). These files duplicated information already discoverable from the source tree, drifted on routine edits, and added ceremony without real enforcement. All of those artifacts and both non-engineering CI jobs are retired; the genuinely non-obvious subsystem invariants from nested `AGENTS.md` files now live directly in Rust `//!` module doc comments (`discovery`, `peer_directory`, `transport`, `ipc`, `manifest`, `daemon`, `request_broker`), while `AGENTS.md` and `CONTRIBUTING.md` are distilled to concise, non-overlapping references alongside the authoritative `spec/`, `docs/decision-log.md`, `docs/open-questions.md`, and real CI gates (`fmt`, `clippy`, `audit`, `test`, `macos`, `bench`, `fuzz`).
 
 ### DEC-034: Re-audit & RustSec closure — canonical fuzz roundtrip, single-encode sends, budget-first mDNS eviction, fail-closed pairing limiter, lock-safe shutdown, and local-file parity
 

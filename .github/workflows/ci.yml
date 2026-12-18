@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -17,53 +16,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Policy check runs independently so a missing score fails its own required
-  # check without withholding formatting, lint, test, or security feedback.
-  check-score:
-    name: score check
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - name: Check for self-assessment score
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          if echo "$PR_BODY" | grep -qP '\*\*Score:\s*\d+\s*/\s*100\*\*'; then
-            score=$(echo "$PR_BODY" | grep -oP '\*\*Score:\s*\K\d+')
-            echo "✅ Self-assessment score: $score/100"
-            if [ "$score" -lt 70 ]; then
-              echo "⚠️  Score below 70 — please review the files in /rubrics and address gaps before requesting review."
-              exit 1
-            fi
-          else
-            echo "❌ No self-assessment score found in PR body."
-            echo "Please add a score line: **Score: NN/100** (see /rubrics)"
-            exit 1
-          fi
-
-  file-length:
-    name: file length
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check .rs files stay under the 1000-line monolith guardrail
-        run: |
-          failed=0
-          while IFS= read -r file; do
-            lines=$(wc -l < "$file")
-            if [ "$lines" -ge 1000 ]; then
-              echo "❌ $file: $lines lines (limit 1000)"
-              failed=1
-            fi
-          done < <(find axon -name '*.rs' -type f)
-          if [ "$failed" -eq 1 ]; then
-            echo "::error::One or more .rs files exceed the 1000-line monolith guardrail."
-            exit 1
-          fi
-          echo "✅ All .rs files are under 1000 lines."
-
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -89,14 +41,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: axon
-      # Keep CI aligned with `make lint`: --all-targets --all-features also
-      # lints tests, benches, and optional features like `generate-docs`. The
-      # separate axon/fuzz package is not part of this workspace; the fuzz job
-      # compiles and runs it.
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
         working-directory: axon
 
-  # Keeps both lockfiles advisory-clean (CONTRIBUTING.md § Security).
   audit:
     name: audit
     needs: [fmt]
