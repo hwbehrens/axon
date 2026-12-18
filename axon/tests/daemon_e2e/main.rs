@@ -13,6 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
+#[path = "../common/mod.rs"]
+mod common;
+
 mod capabilities;
 mod drain;
 mod enrollment;
@@ -22,7 +25,10 @@ mod saturation;
 mod timeouts;
 mod traffic;
 
-use ports::{PORT_BIND_ATTEMPTS, free_port, is_port_conflict, spawn_ready, wait_for_ready};
+use common::{
+    PORT_BIND_ATTEMPTS, free_port, ipc_command, is_port_conflict, read_json, wait_for_task_ready,
+};
+use ports::{spawn_ready, wait_for_ready};
 
 struct RunningDaemon {
     paths: AxonPaths,
@@ -263,26 +269,6 @@ fn spawn_with_budget(
         task: Some(task),
         root,
     }
-}
-
-async fn ipc_command(path: &Path, command: Value) -> Value {
-    let mut stream = UnixStream::connect(path).await.unwrap();
-    stream
-        .write_all(format!("{command}\n").as_bytes())
-        .await
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await.unwrap();
-    serde_json::from_str(&line).unwrap()
-}
-
-async fn read_json(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-        .await
-        .expect("IPC read timeout")
-        .unwrap();
-    serde_json::from_str(&line).unwrap()
 }
 
 /// Poll `peers` until `agent_id` reports `connected`, failing after the
