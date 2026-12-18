@@ -14,9 +14,11 @@ enrollment. Only exercising a service validates a claim.
   (`MAX_MANIFEST_BYTES` 32 KiB, `MAX_SERVICES` 64), custom `Deserialize` via
   `try_from` so invalid manifests cannot exist in daemon state. Tests in
   `types_tests.rs`.
-- `cache.rs` — bounded, TTL-aware runtime cache of remote peer manifests used
-  by `who_can` and the `peers` advisory summary. Runtime-only: no durable
-  store, entries age out. Tests in `cache_tests.rs`.
+- `cache.rs` — bounded, connection-scoped (`ConnectionId`), TTL-aware runtime
+  cache of remote peer manifests used by `who_can` and the `peers` advisory
+  summary. Entries match the installed connection instance ID so reconnects
+  invalidate stale claims immediately. Runtime-only: no durable store. Tests in
+  `cache_tests.rs`.
 
 ## Non-obvious rules
 

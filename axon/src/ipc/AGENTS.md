@@ -13,6 +13,7 @@ Spec compliance (`spec/IPC.md`) > security > usability.
 - `bind.rs`: private-mode (0600) socket binding via a 0700 staging dir and rename.
 - `server.rs`: Listener lifecycle, client accept, broadcast.
 - `client_handler.rs`: Per-client command dispatch, inbound event delivery.
+- `line_reader.rs`: Shared bounded `\n`-terminated line reader enforcing `MAX_IPC_LINE_LENGTH` before buffer allocation (reused by CLI `ipc_client.rs`).
 - `auth.rs`: Unix peer credential authentication.
 - `mod.rs`: Module exports.
 
@@ -31,6 +32,6 @@ Spec compliance (`spec/IPC.md`) > security > usability.
 
 ## Test targets
 
-- Unit: `server_tests.rs`
-- CLI contract: `axon/tests/cli_contract.rs`
+- Unit: `server_tests.rs`, `line_reader_tests.rs`, `client_handler_tests.rs`
+- CLI contract: `axon/tests/cli_contract/`
 - Spec compliance: `axon/tests/spec_compliance.rs`

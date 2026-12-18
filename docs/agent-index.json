@@ -1,8 +1,8 @@
 {
  "schema_version": "1.0.0",
  "status": "normative",
- "last_updated": "2026-02-17",
- "description": "Canonical machine-readable map for agent task routing and subsystem boundaries. Key files list only architecturally significant entry points \u2014 use code_roots directories for full file discovery.",
+ "last_updated": "2026-12-18",
+ "description": "Canonical machine-readable map for agent task routing and subsystem boundaries. Key files list only architecturally significant entry points — use code_roots directories for full file discovery.",
  "authoritative_order": [
   "spec/*",
   "AGENTS.md",
@@ -26,7 +26,8 @@
   "format": "cd axon && make fmt",
   "lint": "cd axon && make lint",
   "unit_tests": "cd axon && make test-unit",
-  "full_tests": "cd axon && make test-all"
+  "full_tests": "cd axon && make test-all",
+  "release_baseline": "cd axon && make baseline"
  },
  "subsystems": [
   {
@@ -94,12 +95,13 @@
     "axon/src/ipc/protocol.rs",
     "axon/src/ipc/server.rs",
     "axon/src/ipc/client_handler.rs",
+    "axon/src/ipc/line_reader.rs",
     "axon/src/ipc/auth.rs"
    ]
   },
   {
    "id": "daemon",
-   "description": "Daemon orchestration, lifecycle, and command dispatch across subsystem owners.",
+   "description": "Daemon orchestration, lifecycle, and typed command scheduling across subsystem owners.",
    "code_roots": [
     "axon/src/daemon"
    ],
@@ -114,7 +116,10 @@
    ],
    "key_files": [
     "axon/src/daemon/mod.rs",
-    "axon/src/daemon/command_handler.rs"
+    "axon/src/daemon/event_loop.rs",
+    "axon/src/daemon/commands/mod.rs",
+    "axon/src/daemon/commands/enrollment.rs",
+    "axon/src/daemon/lockfile.rs"
    ]
   },
   {
@@ -197,7 +202,8 @@
     "rubrics/QUALITY.md"
    ],
    "key_files": [
-    "axon/src/request_broker/mod.rs"
+    "axon/src/request_broker/mod.rs",
+    "axon/src/request_broker/completed_cache.rs"
    ]
   },
   {
@@ -208,7 +214,7 @@
    ],
    "test_roots": [
     "axon/src/manifest",
-    "axon/src/daemon/who_can_tests.rs"
+    "axon/src/daemon/commands/capabilities_tests.rs"
    ],
    "specs": [
     "spec/MESSAGE_TYPES.md",
@@ -222,7 +228,7 @@
    "key_files": [
     "axon/src/manifest/types.rs",
     "axon/src/manifest/cache.rs",
-    "axon/src/daemon/who_can.rs",
+    "axon/src/daemon/commands/capabilities.rs",
     "axon/src/request_broker/describe.rs"
    ]
   },
@@ -273,7 +279,7 @@
    ],
    "test_roots": [
     "axon/src/app",
-    "axon/tests/cli_contract.rs",
+    "axon/tests/cli_contract",
     "axon/tests/cli_contract_config.rs",
     "axon/tests/doctor_contract.rs"
    ],
@@ -311,11 +317,12 @@
    "primary_files": [
     "axon/src/ipc/protocol.rs",
     "axon/src/ipc/server.rs",
-    "axon/src/ipc/client_handler.rs"
+    "axon/src/ipc/client_handler.rs",
+    "axon/src/ipc/line_reader.rs"
    ],
    "also_update": [
     "spec/IPC.md",
-    "axon/tests/cli_contract.rs"
+    "axon/tests/cli_contract"
    ]
   },
   {
@@ -334,11 +341,12 @@
    "task_id": "cli-command-change",
    "subsystem": "cli",
    "primary_files": [
-    "axon/src/app/run.rs"
+    "axon/src/app/run.rs",
+    "axon/src/app/cli/ipc_client.rs"
    ],
    "also_update": [
     "README.md",
-    "axon/tests/cli_contract.rs"
+    "axon/tests/cli_contract"
    ]
   },
   {
@@ -379,6 +387,7 @@
    "subsystem": "daemon",
    "primary_files": [
     "axon/src/daemon/mod.rs",
+    "axon/src/daemon/event_loop.rs",
     "axon/src/transport/reconnect.rs"
    ],
    "also_update": [

@@ -17,6 +17,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Policy check runs independently so a missing score fails its own required
+  # check without withholding formatting, lint, test, or security feedback.
   check-score:
     name: score check
     if: github.event_name == 'pull_request'
@@ -42,8 +44,6 @@ jobs:
 
   file-length:
     name: file length
-    needs: [check-score]
-    if: always() && (needs.check-score.result == 'success' || needs.check-score.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -66,8 +66,6 @@ jobs:
 
   fmt:
     name: fmt
-    needs: [file-length]
-    if: always() && (needs.file-length.result == 'success' || needs.file-length.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -114,7 +112,7 @@ jobs:
 
   test:
     name: test
-    needs: [clippy]
+    needs: [fmt]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -125,6 +123,26 @@ jobs:
           workspaces: axon
       - run: cargo test --locked
         working-directory: axon
+
+  # Focused macOS validation for platform-specific getpeereid credentials,
+  # flock locking, doctor inspection, and daemon/CLI lifecycle.
+  macos:
+    name: macos (ipc, locking, lifecycle)
+    needs: [fmt]
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: axon
+      - name: Run macOS platform tests
+        working-directory: axon
+        run: |
+          cargo test --locked --lib -- ipc::bind ipc::server daemon::lockfile
+          cargo test --locked --bin axon -- app::doctor::checks::daemon_artifacts
+          cargo test --locked --test daemon_lifecycle --test doctor_contract --test cli_contract
 
   bench:
     name: bench

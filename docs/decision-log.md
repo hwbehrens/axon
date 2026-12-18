@@ -10,6 +10,7 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 
 | ID | Date | Subsystem | Title |
 |---|---|---|---|
+| DEC-031 | 2026-12-18 | manifest, cli, daemon, transport, request_broker, ci | Health-scorecard revision: connection-scoped capability cache, validated CLI IPC, unified daemon scheduling with FIFO peer-edit worker, tightened transport/broker APIs |
 | DEC-030 | 2026-10-22 | config, fuzz | Replace deprecated `serde_yaml` with pure-Rust `serde-saphyr` |
 | DEC-029 | 2026-10-22 | transport, identity | TLS stack is `ring`-only: no `aws-lc-rs`, no platform verifier |
 | DEC-028 | 2026-10-19 | daemon, app/doctor, docs | `daemon.pid` authority: the `flock` is authoritative, live-PID records are manual-only for doctor |
@@ -44,6 +45,12 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 ---
 
 ## Entries
+
+### DEC-031: Health-scorecard revision — connection-scoped capability cache, validated CLI IPC, unified daemon scheduling, tightened owner APIs
+
+Date: 2026-12-18 | Subsystem: manifest, cli, daemon, transport, request_broker, ci
+
+A post-hardening code-health pass closed two reproducible boundary bugs and simplified coordination across the three core owners without altering the single-crate architecture or wire/IPC contracts. **(1) Connection-scoped capability cache:** `ConnectionRegistry` allocates an opaque, strictly monotonic `ConnectionId` on every slot installation (including cross-dial replacements that reuse a generation). `ConnectionManager::send_to_with_instance` returns the actual responding `ConnectionId`, and `ManifestCache` requires matching `ConnectionId` on insert, `fresh`, `get`, and `retain_connected` (ignoring inserts from older instances), preventing reconnected peers from exposing stale services across unobserved disconnect gaps or late pulls. **(2) Bounded, typed CLI IPC:** `ipc::read_bounded_line` enforces `MAX_IPC_LINE_LENGTH` before buffer allocation and requires `\n` termination in both the daemon and the CLI; `IpcCommand` now derives `Serialize` so `app/run.rs` emits typed commands, and `ipc_client::validate_daemon_reply` requires boolean `ok` plus command-specific required fields while preserving unknown fields for `--json` output and existing exit codes (`0`/`1`/`2`/`3`). **(3) Unified daemon scheduling & FIFO peer-edit worker:** `daemon/` is split into `mod.rs` (lifecycle), `event_loop.rs` (one exhaustive typed `IpcCommand` switch with unified `Semaphore` permits for `send` and `who_can`), `commands/{send,peers,enrollment,capabilities}.rs`, and `candidates.rs` (O(log N) single-candidate lookup via `PeerDirectory::get_candidate`). `add_peer` and `remove_peer` run on one bounded FIFO worker (`MAX_QUEUED_PEER_EDITS = 64`) off the event loop so slow disk saves never block unrelated `reply`/`status`/disconnect/shutdown paths; pipelined commands from the same client defer in FIFO order until that client's edit finishes, and shutdown drains accepted edits and revocation teardown before releasing `daemon.pid`. **(4) Tighter APIs & shared primitives:** `ConnectionManager::send_to` and `maintain` use the manager's bound `PeerDirectory` directly instead of accepting a second directory argument; `BrokerState::complete` / `complete_matching` centralize pending removal, tombstoning, and waiter notification across all six `RequestBroker` exit paths; `daemon/lockfile.rs` shares its Unix `flock`/PID/inode primitives with `app/doctor`; `AxonPaths::resolve_root` removes `unsafe` env mutation from config tests; duplicated daemon timeout harness code moved into `tests/daemon_e2e/timeouts.rs`. **(5) CI, docs, and baseline:** `check-score` runs independently in CI alongside parallel `fmt`/`clippy`/`audit`/`test` and a focused `macos` job; `make verify` no longer runs CLI contract tests twice; repeated module maps consolidated into `docs/agent-index.json` plus three architectural traces in `CONTRIBUTING.md`; `make baseline` (`axon/scripts/measure_baseline.sh`) records repeatable release RSS/CPU numbers.
 
 ### DEC-030: Replace deprecated `serde_yaml` with pure-Rust `serde-saphyr`
 

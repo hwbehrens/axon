@@ -8,7 +8,8 @@ Exactly one terminal outcome > bounded state > handler convenience.
 
 ## File responsibilities
 
-- `mod.rs`: single handler lease, pending request correlation, reply authorization, disconnect/failure completion.
+- `mod.rs`: single handler lease, pending request correlation, reply authorization, centralized `BrokerState::complete` / `complete_matching` transitions.
+- `completed_cache.rs`: bounded entry/byte tombstone cache for idempotent retry replay.
 - `reply_admission.rs`: admission bounds for handler replies (wire frame plus the requester-side IPC `send` reply wrapper).
 
 ## Guardrails

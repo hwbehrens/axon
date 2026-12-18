@@ -44,7 +44,7 @@ AXON is purpose-built for agents talking to agents. It's structured, authenticat
 Agent ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON Daemon ←→ [Unix Socket IPC] ←→ Agent
 ```
 
-Each machine runs a lightweight daemon (on the order of 10 MB RSS when idle in a local release build, measured on macOS; debug builds are larger. CPU is negligible when idle — no RSS budget is gated or benchmarked). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
+Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 6.59 MiB RSS with `--disable-mdns`, 7.69 MiB RSS with mDNS enabled, 0.0% idle CPU; debug builds are larger — see `docs/open-questions.md` Q-012 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
 
 - **Identity** — Ed25519 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `ed25519.` plus the first 16 bytes of SHA-256(public key), lowercase hex-encoded. Self-signed X.509 cert for QUIC/TLS 1.3.
 - **Discovery** — Bonjour/mDNS finds LAN candidates; candidates remain untrusted until explicitly enrolled.
@@ -299,11 +299,11 @@ These are compile-time constants and cannot be changed via configuration.
 | `INBOUND_READ_TIMEOUT` | `10s` | `daemon/mod.rs` | Maximum time to wait for data on an inbound QUIC stream. |
 | `INBOUND_REQUEST_TIMEOUT` | `30s` | `daemon/mod.rs` | Maximum time an IPC request handler may take to reply. |
 | `MAX_PENDING_REQUESTS` | `1024` | `request_broker/mod.rs` | Maximum inbound requests awaiting the single IPC handler. |
-| `MAX_COMPLETED_CACHE_ENTRIES` | `256` | `request_broker/mod.rs` | Maximum completed-request responses retained for replay of retried exchanges. |
-| `MAX_COMPLETED_CACHE_BYTES` | `4 MiB` | `request_broker/mod.rs` | Aggregate byte budget for the completed-response replay cache. |
+| `MAX_COMPLETED_CACHE_ENTRIES` | `256` | `request_broker/completed_cache.rs` | Maximum completed-request responses retained for replay of retried exchanges. |
+| `MAX_COMPLETED_CACHE_BYTES` | `4 MiB` | `request_broker/completed_cache.rs` | Aggregate byte budget for the completed-response replay cache. |
 | `DIAL_TIMEOUT` | `10s` | `transport/mod.rs` | Maximum time for a single outbound QUIC dial including handshake. Also bounds how long a fresh preferred-direction candidate may replace a healthy connection-slot incumbent (the simultaneous cross-dial race window). |
 | `MAX_TRACKED_SERVICES` | `1024` | `discovery/mod.rs` | Maximum mDNS service instances tracked for stale-observation diffing; overflow evicts the oldest-inserted service and emits lost events. |
-| `MAX_REQUEST_TIMEOUT_SECS` | `3600` | `daemon/command_handler.rs` | Upper bound for caller-supplied `timeout_secs`; larger values are rejected with `invalid_command` instead of overflowing deadline arithmetic. |
+| `MAX_REQUEST_TIMEOUT_SECS` | `3600` | `daemon/commands/send.rs` | Upper bound for caller-supplied `timeout_secs`; larger values are rejected with `invalid_command` instead of overflowing deadline arithmetic. |
 | `PAIR_REQUEST_LOG_WINDOW` | `30s` | `transport/tls.rs` | Rate-limit window for repeated unknown-peer pairing events. |
 | `daemon.pid` (state-root file) | `daemon.pid` | `config/mod.rs` (`AxonPaths::daemon_lock`) | Runtime lock file used for single-instance enforcement. |
 | `MAX_IPC_CLIENTS` | `64` | `daemon/mod.rs` | Maximum simultaneous IPC client connections. |
@@ -318,13 +318,17 @@ These are compile-time constants and cannot be changed via configuration.
 | `MAX_ERROR_CODES` | `32` | `manifest/types.rs` | Maximum declared error codes per service. |
 | `MAX_ERROR_CODE_BYTES` | `64` | `manifest/types.rs` | Maximum UTF-8 length of one declared error code. |
 | `MAX_CONCURRENCY` | `1024` | `manifest/types.rs` | Maximum declared service concurrency. |
-| `WHO_CAN_PULL_TIMEOUT` | `5s` | `daemon/who_can.rs` | Whole-exchange deadline for one `describe` capability pull issued by `who_can`. |
-| `WHO_CAN_CACHE_TTL` | `60s` | `daemon/who_can.rs` | Cached peer manifests older than this are re-pulled on the next `who_can` query. |
+| `WHO_CAN_PULL_TIMEOUT` | `5s` | `daemon/commands/capabilities.rs` | Whole-exchange deadline for one `describe` capability pull issued by `who_can`. |
+| `WHO_CAN_CACHE_TTL` | `60s` | `daemon/commands/capabilities.rs` | Cached peer manifests older than this are re-pulled on the next `who_can` query. |
 | `MAX_MANIFEST_CACHE_ENTRIES` | `256` | `manifest/cache.rs` | Maximum cached remote manifests; overflow evicts the oldest-inserted entry. |
 | `MAX_PEER_STORE_BYTES` | `1 MiB` | `peer_directory/store.rs` | Maximum peer-store file size on load. Non-regular files and larger stores are rejected without unbounded reads. |
 | `PEER_STORE_VERSION` | `1` | `peer_directory/store.rs` | Schema version of the canonical `peers.json` document; stores with any other version are rejected on load. |
 | `MAX_CLIENT_QUEUE` | `1024` | `daemon/mod.rs` | Per-IPC-client outbound message queue depth; overflow disconnects lagging clients. |
 | `MAX_INFLIGHT_SENDS` | `256` | `daemon/mod.rs` | Maximum concurrent outbound IPC send operations; excess `send` commands are rejected with `send_capacity_exceeded`, while control commands remain responsive. |
+| `MAX_INFLIGHT_WHO_CAN` | `8` | `daemon/mod.rs` | Maximum concurrent/parked `who_can` queries; excess queries are rejected with `send_capacity_exceeded`. |
+| `MAX_QUEUED_PEER_EDITS` | `64` | `daemon/commands/enrollment.rs` | Bounded FIFO queue capacity for `add_peer` / `remove_peer` persistence jobs off the main event loop. |
+| `MAX_DEFERRED_PER_CLIENT` | `64` | `daemon/event_loop.rs` | Maximum pipelined commands buffered per client while that client's peer edit is in flight. |
+| `PEER_EDIT_SHUTDOWN_TIMEOUT` | `10s` | `daemon/mod.rs` | Shutdown drain budget for accepted peer edits and revocation teardowns before releasing `daemon.pid`. |
 | `MAX_ACQUIRE_ATTEMPTS` | `8` | `daemon/lockfile.rs` | Bounded retries when acquiring the `daemon.pid` lock; real acquisition succeeds on the first attempt. |
 | `MAX_RELEASE_CAPTURE_ATTEMPTS` | `8` | `daemon/lockfile.rs` | Bounded private recovery names tried while capturing the `daemon.pid` entry during release; exhaustion fails the release instead of unlinking another process's file. |
 | Maximum reconnect backoff | `30s` | `transport/reconnect.rs` | Maximum delay between versioned reconnect attempts. |

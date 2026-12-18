@@ -16,33 +16,26 @@ Read these in order:
 
 The spec is authoritative. If the implementation disagrees with the spec, the spec wins.
 
-## Module Map
+## Subsystem Routing & Architectural Traces
 
-Know where to make changes before you start editing:
+[`docs/agent-index.json`](./docs/agent-index.json) is the single canonical map from subsystems and tasks to entry-point files, normative specs, and test suites. Update `docs/agent-index.json` (and the affected nested `AGENTS.md`) when adding, removing, or renaming subsystem directories or key entry points.
 
-| Change | File(s) |
-|--------|---------|
-| Envelope schema / message kinds | `axon/src/message/envelope.rs` |
-| TLS peer verification / cert parsing | `axon/src/transport/tls.rs` |
-| Connection ownership / QUIC bind / connect / send | `axon/src/transport/quic_transport.rs` (+ `quic_transport_dial.rs`, `quic_transport_epochs.rs`), `axon/src/transport/connection_registry.rs` |
-| Connection loop / framing / inbound stream handlers | `axon/src/transport/connection.rs` (+ `connection_streams.rs`) |
-| Reconnect attempt versioning / backoff | `axon/src/transport/reconnect.rs` |
-| IPC command/reply schema | `axon/src/ipc/protocol.rs` |
-| IPC server behavior / broadcast | `axon/src/ipc/server.rs` |
-| IPC peer credential auth | `axon/src/ipc/auth.rs` |
-| Peer identity / trust / locators / pin snapshots | `axon/src/peer_directory/` (persistence transaction worker: `peer_directory/persistence.rs`) |
-| Inbound request correlation / handler lease | `axon/src/request_broker/` |
-| Capability manifests / describe answering / who_can | `axon/src/manifest/`, `axon/src/daemon/who_can.rs` |
-| Bonjour/mDNS candidate discovery | `axon/src/discovery/` |
-| Daemon event loop / startup / shutdown | `axon/src/daemon/mod.rs` |
-| Command dispatch | `axon/src/daemon/command_handler.rs` |
-| CLI commands | `axon/src/app/run.rs` |
-| Doctor diagnostics | `axon/src/app/doctor/` |
-| CLI example output | `axon/src/app/examples.rs` |
-| Ed25519 identity / agent ID | `axon/src/identity/` |
-| Config file parsing | `axon/src/config/` |
+Three end-to-end traces explain how the core owners (`PeerDirectory`, `ConnectionManager`, `RequestBroker`) coordinate under concurrency:
 
-For machine-readable task routing (subsystem → files → specs → tests), see [`docs/agent-index.json`](./docs/agent-index.json). When adding, removing, or renaming modules, update `docs/agent-index.json` in the same change.
+### 1. Enroll or revoke a peer
+- **Owners:** `PeerDirectory` (`axon/src/peer_directory/`) owns trust state and atomic `peers.json` persistence; `ConnectionManager` (`axon/src/transport/quic_transport_revoke.rs`) owns paired revocation teardown.
+- **Key handoff:** `event_loop.rs` routes `add_peer`/`remove_peer` onto one bounded FIFO worker (`daemon/commands/enrollment.rs`) while deferring pipelined commands from that same client so unrelated clients never stall on disk I/O. `PeerDirectory::commit_persistent` holds `save_lock` across snapshot -> lock-free `PeerStore::save` -> delta apply -> in-place `PinningSnapshotHandle::replace` inside a detached worker (cancellation-shielded). Revocation runs exclusively through `ConnectionManager::revoke_peer` on a tracked detached task: commit trust removal first, then `close_peer` (advance per-peer enrollment epoch -> cancel dial token -> close slot). Shutdown drains the FIFO worker before releasing `daemon.pid`.
+- **Regression tests:** `peer_directory/interleaving_tests.rs`, `transport/quic_transport_tests/send_semantics.rs::cancelled_revoke_still_tears_down_transport`, `daemon/persistence_scheduling_tests.rs`.
+
+### 2. Send, retry, and reply
+- **Owners:** `ConnectionManager` (`axon/src/transport/quic_transport.rs`) owns the whole-exchange deadline and slot retirement; `RequestBroker` (`axon/src/request_broker/mod.rs`) owns the single handler lease, pending map, and tombstones.
+- **Key handoff:** `event_loop.rs` acquires an unwind-safe `send_budget` `Semaphore` permit and spawns `commands/send.rs`. `ConnectionManager::send_to` computes one `Instant` deadline covering dial, stream open, write, and response read; on failure it retires only the exact failing connection (`retire_if_current_connection`) and retries at most once when `retry_permitted` confirms at-most-once safety (never retrying an ambiguous fire-and-forget `message`). On the receiver, `BrokerState::complete` is the single synchronous transition that removes a pending request, records its tombstone in `CompletedCache`, and notifies the awaiting QUIC stream across replies, timeouts, delivery errors, disconnects, and lag reconciliation.
+- **Regression tests:** `transport/quic_transport_tests/{send_semantics.rs,dial_bounds.rs}`, `request_broker/replay_tests.rs`, `tests/daemon_e2e/timeouts.rs`.
+
+### 3. Serve and discover capabilities
+- **Owners:** `RequestBroker` (`axon/src/request_broker/describe.rs`) owns the local published manifest alongside the handler lease; `ManifestCache` (`axon/src/manifest/cache.rs`) caches remote claims keyed by `(AgentId, ConnectionId)`.
+- **Key handoff:** `serve` atomically acquires/refreshes the handler lease and manifest; disconnect clears both immediately. Inbound `describe` is answered directly by the broker before the tombstone cache without waking the handler. `who_can` acquires a `who_can_budget` permit, serializes pulls under `who_can_gate`, sends `describe` via `ConnectionManager::send_to_with_instance`, and inserts/reads `ManifestCache` only when the responding `ConnectionId` matches the peer's currently installed slot (fresh on every installation, including cross-dial replacement). `peers` reads the same `(AgentId, ConnectionId)` entry so reconnects across an unobserved gap never surface stale services.
+- **Regression tests:** `manifest/cache_tests.rs`, `daemon/commands/capabilities_tests.rs`, `tests/daemon_e2e/capabilities.rs::reconnected_peer_does_not_expose_stale_capabilities_across_unobserved_gap`.
 
 ## Invariants
 
@@ -162,7 +155,7 @@ Every change must include tests. The test structure:
 
 ### Required review gates for user-visible changes
 
-- If you touch CLI parsing/output/routing in `axon/src/app/run.rs`, add or update at least one black-box CLI contract test in `axon/tests/cli_contract.rs`.
+- If you touch CLI parsing/output/routing in `axon/src/app/run.rs`, add or update at least one black-box CLI contract test in `axon/tests/cli_contract/`.
 - If you change persisted files or on-disk formats (`identity.key`, `identity.pub`, `peers.json`, `config.yaml` semantics), document reset/re-init guidance in the same PR (README/spec/release notes as appropriate).
 - If you change behavior shown in CLI help, examples, or spec text, update all affected artifacts in the same PR (`--help`, `README.md`, `spec/`).
 - If you change CLI command inventory/help semantics, update docs-conformance coverage (`axon/tests/spec_compliance/cli_help.rs`) as needed.

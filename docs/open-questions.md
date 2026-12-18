@@ -126,3 +126,11 @@ Each entry: ID, date opened, context, resolution path, owner, status (open/resol
 - Resolution path: Keep the acknowledged-success behavior (an `Err` after the rename would falsely report "nothing persisted" while new content is live) and qualify the wording: durable means the write is atomic and crash-localized to the rename, not that a power loss immediately after the rename cannot lose the directory entry; or make the directory sync a hard requirement and fail the mutation before publishing the pin snapshot. Until decided, the warning-and-success behavior in `axon/src/peer_directory/store.rs` is authoritative; `peer_directory/AGENTS.md` already notes that `store.save` never errors after its rename.
 - Owner: protocol, peer directory, persistence
 - Status: open
+
+## Q-013: Spec `<5MB RSS` target vs measured release daemon memory footprint
+
+- Date opened: 2026-12-18
+- Context: `spec/SPEC.md` §12 success criterion 5 states "Daemon uses <5MB RSS memory." Reproducible local release measurements via `axon/scripts/measure_baseline.sh` (`make baseline`, macOS arm64, `rustc 1.100.1`, 0 peers, idle after 2s) measure 6.59 MiB RSS with `--disable-mdns` and 7.69 MiB RSS with mDNS enabled (0.0% idle CPU; 11.03 MiB release binary), down from ~10 MB before the `ring`-only TLS cleanup (`DEC-029`), but still above 5 MB.
+- Resolution path: Either update `spec/SPEC.md` §12 to reflect a realistic RSS target for a Rust + tokio + quinn + ring + mdns-sd daemon (with explicit OS/mode/peer-count measurement conditions matching `make baseline`), or fund a targeted memory-reduction pass (e.g., smaller tokio worker pool / allocator / buffer tuning) if sub-5 MB RSS is a hard product requirement. Until resolved, `README.md` reports the reproducible measured baseline without altering `spec/SPEC.md` §12.
+- Owner: product, daemon, transport
+- Status: open
