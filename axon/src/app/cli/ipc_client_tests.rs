@@ -125,6 +125,14 @@ fn parse_daemon_reply_rejects_malformed_shapes_and_preserves_unknown_fields() {
         parse_daemon_reply::<SendRequestReply>("send", json!({"ok": true, "msg_id": "x"})).is_err(),
         "request reply without response object must fail validation"
     );
+    assert!(
+        parse_daemon_reply::<SendRequestReply>(
+            "send",
+            json!({"ok": true, "msg_id": "x", "response": {"kind": "request"}})
+        )
+        .is_err(),
+        "non-reply response.kind must fail validation instead of exiting 0"
+    );
 }
 
 #[test]

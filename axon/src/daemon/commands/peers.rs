@@ -37,7 +37,6 @@ pub(in crate::daemon) async fn handle_peers(
         let services = if let Some(conn_id) = conn_id {
             ctx.manifest_cache
                 .get(peer.identity.agent_id(), conn_id)
-                .await
                 .map(|manifest| {
                     manifest
                         .services()

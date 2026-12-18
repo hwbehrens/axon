@@ -97,7 +97,7 @@ async fn execute_edit(ctx: &DaemonContext, edit: PeerEdit) -> DaemonReply {
             // gate's revocation guarantee cannot be bypassed.
             match ctx.transport.revoke_peer(&agent_id).await {
                 Ok(_) => {
-                    ctx.manifest_cache.remove(&agent_id).await;
+                    ctx.manifest_cache.remove(&agent_id);
                     DaemonReply::PeerChanged {
                         ok: true,
                         agent_id: agent_id.to_string(),

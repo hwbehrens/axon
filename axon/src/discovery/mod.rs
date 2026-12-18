@@ -101,6 +101,13 @@ impl ServiceTracker {
         fullname: String,
         observations: Vec<PeerObservation>,
     ) -> Vec<DiscoveryEvent> {
+        // Self-advertisements, malformed records, and loopback/link-local-only
+        // records produce zero dialable observations. Remove any prior record
+        // instead of storing an empty placeholder so hostile empty-service
+        // floods consume zero tracking slots and can never evict live peers.
+        if observations.is_empty() {
+            return self.remove_service(&fullname);
+        }
         let mut events = Vec::new();
         // Whether this name is NEWLY tracked, computed BEFORE the insert:
         // an empty previous set cannot play this role because a refresh of a

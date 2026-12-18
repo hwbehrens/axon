@@ -15,7 +15,6 @@ use tracing::{debug, warn};
 use crate::ipc::{DaemonReply, ServiceMatch, ServiceSummary, bounded_who_can_reply};
 use crate::manifest::{Manifest, ManifestCache};
 use crate::message::{AgentId, Envelope, MessageKind};
-use crate::peer_directory::PeerTrust;
 use crate::transport::ConnectionId;
 
 use super::DaemonContext;
@@ -41,11 +40,7 @@ pub(in crate::daemon) async fn handle(
     // Snapshot each peer's installed connection ID so reconnects invalidate
     // superseded cache entries even when no query ran during the gap.
     let mut connected: Vec<(AgentId, ConnectionId)> = Vec::new();
-    for peer in ctx.directory.list().await {
-        if peer.trust != PeerTrust::Enrolled {
-            continue;
-        }
-        let agent_id = peer.identity.agent_id().clone();
+    for agent_id in ctx.directory.enrolled_agent_ids().await {
         if let Some(conn_id) = ctx.transport.connection_id(&agent_id).await {
             connected.push((agent_id, conn_id));
         }
@@ -55,7 +50,7 @@ pub(in crate::daemon) async fn handle(
     // Connection-scoped cache: entries for disconnected, revoked, or
     // reconnected peers are evicted here, so advisory `services` summaries
     // never outlive the installed connection that produced them.
-    ctx.manifest_cache.retain_connected(&connected).await;
+    ctx.manifest_cache.retain_connected(&connected);
 
     // Refresh stale or missing entries concurrently; fresh entries answer
     // from cache without waking the network.
@@ -64,7 +59,6 @@ pub(in crate::daemon) async fn handle(
         if ctx
             .manifest_cache
             .fresh(agent_id, *conn_id, WHO_CAN_CACHE_TTL)
-            .await
             .is_none()
         {
             let ctx = ctx.clone();
@@ -85,16 +79,20 @@ pub(in crate::daemon) async fn handle(
                     responding_id,
                     current_id,
                     manifest,
-                )
-                .await
-                {
+                ) {
                     debug!(
                         peer = %agent_id,
                         "discarding capability pull for disconnected or superseded connection"
                     );
                 }
             }
-            Ok(PullOutcome::Declined(agent_id)) => {
+            Ok(PullOutcome::Declined(agent_id, responding_id)) => {
+                // Evict any expired cached manifest on this connection so
+                // `peers` stops surfacing withdrawn services immediately.
+                if ctx.transport.connection_id(&agent_id).await == Some(responding_id) {
+                    ctx.manifest_cache
+                        .remove_if_connection(&agent_id, responding_id);
+                }
                 debug!(peer = %agent_id, "peer published no capability manifest");
             }
             Ok(PullOutcome::Unreachable(agent_id)) => unreachable.push(agent_id.to_string()),
@@ -108,11 +106,11 @@ pub(in crate::daemon) async fn handle(
         let Some(current_id) = ctx.transport.connection_id(agent_id).await else {
             continue;
         };
-        let Some(manifest) = ctx
-            .manifest_cache
-            .fresh(agent_id, current_id, WHO_CAN_CACHE_TTL)
-            .await
-        else {
+        // Read by current connection ID without a second TTL check: every
+        // entry was either verified fresh before pulls or refreshed above
+        // under `who_can_gate`, so an entry crossing 60s mid-query must not
+        // be silently dropped from both `matches` and `unreachable`.
+        let Some(manifest) = ctx.manifest_cache.get(agent_id, current_id) else {
             continue;
         };
         let services = match_services(query.as_deref(), &manifest);
@@ -134,7 +132,7 @@ pub(in crate::daemon) async fn handle(
 /// Insert a pulled manifest only if `responding_id` still matches the peer's
 /// currently installed connection. Returns `true` if cached, `false` if the
 /// pull was discarded as stale.
-pub(super) async fn record_pulled_manifest(
+pub(super) fn record_pulled_manifest(
     cache: &ManifestCache,
     agent_id: AgentId,
     responding_id: ConnectionId,
@@ -144,7 +142,7 @@ pub(super) async fn record_pulled_manifest(
     if current_id != Some(responding_id) {
         return false;
     }
-    cache.insert(agent_id, responding_id, manifest).await;
+    cache.insert(agent_id, responding_id, manifest);
     true
 }
 
@@ -152,7 +150,7 @@ enum PullOutcome {
     Manifest(AgentId, ConnectionId, Manifest),
     /// The peer answered but published no usable manifest (e.g. an explicit
     /// `no_manifest` error). Reported as "no services", not unreachable.
-    Declined(AgentId),
+    Declined(AgentId, ConnectionId),
     Unreachable(AgentId),
 }
 
@@ -171,14 +169,9 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
         Ok((Some(response), responding_id)) => match response.kind {
             MessageKind::Response => match response.payload_as::<Manifest>() {
                 Ok(manifest) => PullOutcome::Manifest(agent_id.clone(), responding_id, manifest),
-                // A `response` whose payload is not a valid manifest is a
-                // failed capability pull, not a declined one.
                 Err(_) => PullOutcome::Unreachable(agent_id.clone()),
             },
             MessageKind::Error => {
-                // Expected, explicit declines: nothing published, or an older
-                // peer that cannot apply bidirectional `describe` semantics
-                // (spec/MESSAGE_TYPES.md forward-compatibility rule).
                 let code = response.payload_value().ok().and_then(|payload| {
                     payload
                         .get("code")
@@ -187,7 +180,7 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
                 });
                 match code.as_deref() {
                     Some("no_manifest") | Some("unsupported_kind") => {
-                        PullOutcome::Declined(agent_id.clone())
+                        PullOutcome::Declined(agent_id.clone(), responding_id)
                     }
                     _ => PullOutcome::Unreachable(agent_id.clone()),
                 }

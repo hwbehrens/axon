@@ -8,6 +8,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+ACTIVE_PID=""
+ACTIVE_ROOT=""
+
+cleanup() {
+    if [[ -n "$ACTIVE_PID" ]]; then
+        kill -TERM "$ACTIVE_PID" 2>/dev/null || true
+        wait "$ACTIVE_PID" 2>/dev/null || true
+        ACTIVE_PID=""
+    fi
+    if [[ -n "$ACTIVE_ROOT" && -d "$ACTIVE_ROOT" ]]; then
+        rm -rf "$ACTIVE_ROOT"
+        ACTIVE_ROOT=""
+    fi
+}
+trap cleanup EXIT INT TERM
+
 cd "$CRATE_DIR"
 cargo build --release --locked --quiet
 
@@ -35,33 +51,39 @@ printf "%-18s %-6s %-10s %-10s\n" "--------------" "-----" "-------" "---------"
 measure_mode() {
     local mode="$1"
     shift
-    local root
-    root="$(mktemp -d)"
+    ACTIVE_ROOT="$(mktemp -d)"
     local port
     port="$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 
-    "$BIN" --state-root "$root" -q daemon --port "$port" "$@" &
-    local pid=$!
+    "$BIN" --state-root "$ACTIVE_ROOT" -q daemon --port "$port" "$@" &
+    ACTIVE_PID=$!
 
-    # Wait until daemon responds to `status`.
+    local ready=0
     for _ in $(seq 1 50); do
-        if "$BIN" --state-root "$root" status --json >/dev/null 2>&1; then
+        if "$BIN" --state-root "$ACTIVE_ROOT" status --json >/dev/null 2>&1; then
+            ready=1
             break
+        fi
+        if ! kill -0 "$ACTIVE_PID" 2>/dev/null; then
+            echo "error: daemon exited early during $mode baseline" >&2
+            exit 1
         fi
         sleep 0.1
     done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "error: daemon did not become ready within 5s for $mode baseline" >&2
+        exit 1
+    fi
 
     # Allow startup allocations and timers to settle before sampling.
     sleep 2
     local stats
-    stats="$(ps -o rss=,%cpu= -p "$pid" | awk '{printf "%.2f %.1f", $1/1024.0, $2}')"
+    stats="$(ps -o rss=,%cpu= -p "$ACTIVE_PID" | awk '{printf "%.2f %.1f", $1/1024.0, $2}')"
     local rss cpu
     rss="$(echo "$stats" | awk '{print $1}')"
     cpu="$(echo "$stats" | awk '{print $2}')"
 
-    kill -TERM "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    rm -rf "$root"
+    cleanup
 
     printf "%-18s %-6s %-10s %-10s\n" "$mode" "0" "$rss" "$cpu"
 }

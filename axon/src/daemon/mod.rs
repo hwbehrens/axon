@@ -186,7 +186,8 @@ async fn run_daemon_inner(
         manifest_cache: ManifestCache::new(),
         who_can_gate: Arc::new(tokio::sync::Mutex::new(())),
     };
-    let (peer_edit_tx, peer_edit_done_rx, peer_edit_worker) = spawn_peer_edit_worker(ctx.clone());
+    let (peer_edit_tx, peer_edit_done_rx, mut peer_edit_worker) =
+        spawn_peer_edit_worker(ctx.clone());
     let budgets = EventLoopBudgets {
         send_budget: Arc::new(Semaphore::new(
             opts.max_inflight_sends.unwrap_or(MAX_INFLIGHT_SENDS),
@@ -210,11 +211,24 @@ async fn run_daemon_inner(
 
     // `event_loop::run` dropped `peer_edit_tx`, so the FIFO worker drains
     // every accepted edit and revocation teardown before exiting. Join it
-    // before closing transport and releasing `daemon.pid`.
-    match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, peer_edit_worker).await {
+    // before closing transport and releasing `daemon.pid`. On timeout, abort
+    // and await the worker so no detached task can keep mutating `peers.json`
+    // after `daemon.pid` is released.
+    let mut edit_drain_error: Option<anyhow::Error> = None;
+    match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut peer_edit_worker).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!(error = %err, "peer-edit worker panicked during shutdown"),
-        Err(_) => warn!("timed out draining in-flight peer edits during shutdown"),
+        Ok(Err(err)) => {
+            warn!(error = %err, "peer-edit worker panicked during shutdown");
+            edit_drain_error = Some(anyhow::anyhow!("peer-edit worker panicked: {err}"));
+        }
+        Err(_) => {
+            warn!("timed out draining in-flight peer edits during shutdown; aborting worker");
+            peer_edit_worker.abort();
+            let _ = peer_edit_worker.await;
+            edit_drain_error = Some(anyhow::anyhow!(
+                "timed out draining in-flight peer edits during shutdown"
+            ));
+        }
     }
 
     transport.close_all().await;
@@ -235,6 +249,9 @@ async fn run_daemon_inner(
         warn!(error = %err, "failed to remove daemon lock file");
     }
     cleanup_result?;
+    if let Some(err) = edit_drain_error {
+        return Err(err);
+    }
     info!("shutdown complete");
     Ok(())
 }

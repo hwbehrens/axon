@@ -53,51 +53,43 @@ fn whitespace_only_query_lists_everything() {
     assert_eq!(match_services(Some("   "), &manifest).len(), 1);
 }
 
-#[tokio::test]
-async fn pull_from_superseded_connection_is_discarded_not_cached() {
+#[test]
+fn pull_from_superseded_connection_is_discarded_not_cached() {
     let cache = ManifestCache::new();
     let peer = AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
     let old_conn = ConnectionId::from_raw_for_test(1);
     let new_conn = ConnectionId::from_raw_for_test(2);
 
-    // An in-flight pull answered by `old_conn` finishes after `new_conn` has
-    // replaced the slot: it must be discarded and leave the cache empty.
     let stored = record_pulled_manifest(
         &cache,
         peer.clone(),
         old_conn,
         Some(new_conn),
         manifest_with_services(&[("old_svc", "stale")]),
-    )
-    .await;
+    );
     assert!(!stored, "pull from superseded connection must be rejected");
-    assert!(cache.get(&peer, old_conn).await.is_none());
-    assert!(cache.get(&peer, new_conn).await.is_none());
+    assert!(cache.get(&peer, old_conn).is_none());
+    assert!(cache.get(&peer, new_conn).is_none());
 
-    // A pull from a disconnected peer is also rejected.
     let stored = record_pulled_manifest(
         &cache,
         peer.clone(),
         new_conn,
         None,
         manifest_with_services(&[("old_svc", "stale")]),
-    )
-    .await;
+    );
     assert!(!stored);
 
-    // A pull whose responding connection still matches the installed slot is
-    // cached under that connection ID.
     let stored = record_pulled_manifest(
         &cache,
         peer.clone(),
         new_conn,
         Some(new_conn),
         manifest_with_services(&[("new_svc", "fresh")]),
-    )
-    .await;
+    );
     assert!(stored);
     assert_eq!(
-        cache.get(&peer, new_conn).await.unwrap().services()[0].id,
+        cache.get(&peer, new_conn).unwrap().services()[0].id,
         "new_svc"
     );
 }

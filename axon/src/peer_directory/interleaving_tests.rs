@@ -49,7 +49,7 @@ async fn revocation_cleans_observations_that_raced_the_snapshot() {
         .observation_index
         .insert(raced_id.clone(), agent_id.clone());
 
-    (plan.apply)(&mut state);
+    (plan.apply.expect("revocation plan applies delta"))(&mut state);
 
     assert!(!state.enrolled.contains_key(&agent_id));
     assert!(

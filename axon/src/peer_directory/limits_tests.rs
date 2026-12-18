@@ -419,3 +419,25 @@ fn locator_parse_rejects_port_zero_for_ip_literals_and_hostnames() {
     assert!(PeerLocator::parse("127.0.0.1:7100").is_ok());
     assert!(PeerLocator::parse("[::1]:7100").is_ok());
 }
+
+#[tokio::test]
+async fn expire_observations_does_not_report_enrolled_peers_as_expired_candidates() {
+    let (_root, directory) = directory().await;
+    let enrolled = identity(88);
+    let enrolled_id = enrolled.agent_id().clone();
+    directory.enroll(enrolled, Vec::new()).await.unwrap();
+
+    let mut obs = observation(88, "mdns:enrolled:old", "127.0.0.1:7888");
+    let now = Instant::now();
+    obs.observed_at = now - Duration::from_secs(120);
+    directory.observe(obs).await;
+
+    let expired_candidates = directory
+        .expire_observations(now, Duration::from_secs(60))
+        .await;
+    assert!(
+        expired_candidates.is_empty(),
+        "expiring an enrolled peer's observation must not report it as a removed candidate: {expired_candidates:?}"
+    );
+    assert!(directory.get_enrolled(&enrolled_id).await.is_some());
+}

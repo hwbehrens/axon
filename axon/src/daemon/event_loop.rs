@@ -109,6 +109,20 @@ impl Scheduler {
 
     async fn on_edit_done(&mut self, client_id: u64) {
         self.active_edit_clients.remove(&client_id);
+        // Guard against the select race where `disconnect_rx` fired before
+        // trailing buffered commands drained from `command_rx`: discard queued
+        // commands if the client is already gone.
+        if self.deferred_by_client.contains_key(&client_id)
+            && !self
+                .ctx
+                .ipc
+                .connected_client_ids()
+                .await
+                .contains(&client_id)
+        {
+            self.deferred_by_client.remove(&client_id);
+            return;
+        }
         while !self.active_edit_clients.contains(&client_id) {
             let next = self
                 .deferred_by_client
@@ -315,7 +329,9 @@ pub(super) async fn run(
     tasks: &mut JoinSet<Result<()>>,
 ) -> JoinSet<()> {
     let mut stale_interval = tokio::time::interval(Duration::from_secs(5));
+    stale_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reconnect_interval = tokio::time::interval(Duration::from_secs(1));
+    reconnect_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut discovery_open = true;
     let mut candidate_broadcast = CandidateBroadcast::default();
     let mut scheduler = Scheduler::new(ctx.clone(), budgets, channels.peer_edit_tx);

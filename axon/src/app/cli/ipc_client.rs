@@ -10,7 +10,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axon::config::AxonPaths;
-use axon::ipc::{IpcCommand, MAX_IPC_LINE_LENGTH, ReadLineOutcome, read_bounded_line};
+use axon::ipc::{
+    IpcCommand, IpcReplyKind, MAX_IPC_LINE_LENGTH, ReadLineOutcome, read_bounded_line,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -79,7 +81,7 @@ pub struct SendMessageReply {
 
 #[derive(Debug, Deserialize)]
 pub struct EmbeddedResponse {
-    pub kind: String,
+    pub kind: IpcReplyKind,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,10 +93,9 @@ pub struct SendRequestReply {
 
 impl SendRequestReply {
     pub fn exit_code(&self) -> ExitCode {
-        if self.response.kind == "error" {
-            ExitCode::from(2)
-        } else {
-            ExitCode::SUCCESS
+        match self.response.kind {
+            IpcReplyKind::Error => ExitCode::from(2),
+            IpcReplyKind::Response => ExitCode::SUCCESS,
         }
     }
 }

@@ -163,18 +163,17 @@ fn empty_resolution(tracker: &mut ServiceTracker, fullname: &str) {
 }
 
 #[test]
-fn repeated_empty_refresh_does_not_grow_insertion_order() {
+fn repeated_empty_refresh_consumes_zero_tracking_capacity() {
     let mut tracker = ServiceTracker::new();
 
     for _ in 0..1_000 {
         empty_resolution(&mut tracker, "self-or-malformed._axon._udp.local.");
     }
 
-    assert_eq!(tracker.observations_by_service.len(), 1);
-    assert_eq!(
-        tracker.insertion_order.len(),
-        1,
-        "refreshes of an already-tracked name must not re-append to the order queue"
+    assert!(tracker.observations_by_service.is_empty());
+    assert!(
+        tracker.insertion_order.is_empty(),
+        "empty/self/malformed records must never occupy tracking slots"
     );
 }
 
@@ -197,40 +196,49 @@ fn valid_service_refresh_keeps_single_queue_entry() {
 }
 
 #[test]
-fn unique_empty_services_stay_bounded_at_capacity() {
-    let mut tracker = ServiceTracker::new();
+fn empty_service_flood_cannot_evict_live_peers() {
+    let (local, _) = identity(15);
+    let (remote, public_key) = identity(16);
+    let info = service(&remote, &public_key);
+    let valid = parse_resolved_service(&local, &info).expect("valid observation");
 
-    // More unique names than MAX_TRACKED_SERVICES: each new name past the
-    // cap evicts the oldest live entry, so neither structure may exceed it.
+    let mut tracker = ServiceTracker::new();
+    let _ = tracker.observe_resolution("live-peer._axon._udp.local.".to_string(), valid);
+
+    // Flood more unique empty/malformed service names than MAX_TRACKED_SERVICES:
+    // the live peer must survive untouched with zero Lost events.
     for index in 0..(MAX_TRACKED_SERVICES + 64) {
-        empty_resolution(&mut tracker, &format!("churn-{index}._axon._udp.local."));
+        let events =
+            tracker.observe_resolution(format!("flood-{index}._axon._udp.local."), Vec::new());
+        assert!(events.is_empty(), "empty flood must not evict live peers");
     }
 
-    assert_eq!(tracker.observations_by_service.len(), MAX_TRACKED_SERVICES);
+    assert_eq!(tracker.observations_by_service.len(), 1);
+    assert_eq!(tracker.insertion_order.len(), 1);
     assert!(
-        tracker.insertion_order.len() <= MAX_TRACKED_SERVICES,
-        "order queue must stay bounded by the tracked-service cap"
+        tracker
+            .observations_by_service
+            .contains_key("live-peer._axon._udp.local.")
     );
 }
 
 #[test]
 fn removal_compacts_stale_queue_entries() {
+    let (local, _) = identity(17);
+    let (remote, public_key) = identity(18);
+    let info = service(&remote, &public_key);
     let mut tracker = ServiceTracker::new();
-    for index in 0..64 {
-        empty_resolution(&mut tracker, &format!("gone-{index}._axon._udp.local."));
+    for index in 0..8 {
+        let obs = parse_resolved_service(&local, &info).expect("valid observation");
+        let _ = tracker.observe_resolution(format!("gone-{index}._axon._udp.local."), obs);
     }
 
-    for index in 0..64 {
-        let events = tracker.remove_service(&format!("gone-{index}._axon._udp.local."));
-        assert!(events.is_empty());
+    for index in 0..8 {
+        let _ = tracker.remove_service(&format!("gone-{index}._axon._udp.local."));
     }
 
     assert!(tracker.observations_by_service.is_empty());
-    assert!(
-        tracker.insertion_order.len() < 16,
-        "compaction must prune stale entries: {}",
-        tracker.insertion_order.len()
-    );
+    assert!(tracker.insertion_order.is_empty());
 }
 
 // ---------------------------------------------------------------------------
