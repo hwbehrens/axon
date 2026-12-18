@@ -1,11 +1,10 @@
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, anyhow};
 use axon::config::{AxonPaths, PersistedConfig, load_persisted_config, save_persisted_config};
 use axon::peer_directory::PeerLocator;
 use clap::{ArgGroup, Args, ValueEnum};
 use serde_json::{Map, Value, json};
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ConfigKey {
@@ -226,8 +225,7 @@ async fn ensure_config_file(paths: &AxonPaths) -> Result<()> {
     if let Some(parent) = paths.config.parent()
         && !parent.exists()
     {
-        tokio::fs::create_dir_all(parent)
-            .await
+        std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory: {}", parent.display()))?;
     }
 
@@ -254,7 +252,7 @@ async fn open_in_editor(config_path: &std::path::Path) -> Result<()> {
     command.args(parts);
     command.arg(config_path);
 
-    let status = command.status().await.context("failed to run $EDITOR")?;
+    let status = command.status().context("failed to run $EDITOR")?;
     if !status.success() {
         anyhow::bail!("editor exited with status {status}");
     }

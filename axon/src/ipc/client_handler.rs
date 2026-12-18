@@ -111,7 +111,10 @@ pub(super) async fn handle_client(
     });
 
     let mut reader = BufReader::new(read_half);
-    let mut buf = Vec::with_capacity(MAX_IPC_LINE_LENGTH);
+    // Start compact (1 KiB) instead of eagerly reserving 64 KiB per idle
+    // client; `read_bounded_line` still enforces MAX_IPC_LINE_LENGTH before
+    // growing `buf`.
+    let mut buf = Vec::with_capacity(1024);
     let mut writer_close_mode = WriterCloseMode::Immediate;
     loop {
         if cancel.is_cancelled() {

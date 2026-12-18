@@ -168,7 +168,7 @@ impl PersistedConfig {
 }
 
 pub async fn load_persisted_config(path: &Path) -> Result<PersistedConfig> {
-    let raw = match tokio::fs::read_to_string(path).await {
+    let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(PersistedConfig::default()),
         Err(err) => {
@@ -203,8 +203,7 @@ fn is_legacy_peers_error(err: &serde_saphyr::Error) -> bool {
 
 pub async fn save_persisted_config(path: &Path, config: &PersistedConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
+        fs::create_dir_all(parent)
             .with_context(|| format!("failed to create config directory: {}", parent.display()))?;
     }
     let serialized = serde_saphyr::to_string(config)
@@ -217,21 +216,19 @@ pub async fn save_persisted_config(path: &Path, config: &PersistedConfig) -> Res
         .and_then(|name| name.to_str())
         .unwrap_or("config.yaml");
     let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
-    let result = async {
-        tokio::fs::write(&temp_path, serialized)
-            .await
+    let result = (|| -> Result<()> {
+        fs::write(&temp_path, serialized)
             .with_context(|| format!("failed to write config: {}", temp_path.display()))?;
-        tokio::fs::rename(&temp_path, path).await.with_context(|| {
+        fs::rename(&temp_path, path).with_context(|| {
             format!(
                 "failed to atomically replace config {} with {}",
                 path.display(),
                 temp_path.display()
             )
         })
-    }
-    .await;
+    })();
     if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp_path).await;
+        let _ = fs::remove_file(&temp_path);
     }
     result
 }

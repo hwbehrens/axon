@@ -101,28 +101,24 @@ impl IpcServer {
         config: IpcServerConfig,
     ) -> Result<(Self, mpsc::Receiver<CommandEvent>)> {
         if socket_path.exists() {
-            let meta = tokio::fs::symlink_metadata(&socket_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to read metadata for socket path: {}",
-                        socket_path.display()
-                    )
-                })?;
+            let meta = fs::symlink_metadata(&socket_path).with_context(|| {
+                format!(
+                    "failed to read metadata for socket path: {}",
+                    socket_path.display()
+                )
+            })?;
             if !meta.file_type().is_socket() {
                 anyhow::bail!(
                     "refusing to remove non-socket file at socket path: {}",
                     socket_path.display()
                 );
             }
-            tokio::fs::remove_file(&socket_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to remove stale unix socket: {}",
-                        socket_path.display()
-                    )
-                })?;
+            fs::remove_file(&socket_path).with_context(|| {
+                format!(
+                    "failed to remove stale unix socket: {}",
+                    socket_path.display()
+                )
+            })?;
         }
 
         // Bind inside a private staging dir, then rename into place. The

@@ -18,11 +18,10 @@ async fn missing_config_uses_local_defaults() {
 async fn config_contains_only_local_daemon_settings() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(
+    std::fs::write(
         &path,
         "name: alice\nport: 7200\nadvertise_addr: alice.local:7200\n",
     )
-    .await
     .expect("write config");
 
     let config = Config::load(&path).await.expect("load config");
@@ -36,11 +35,10 @@ async fn config_contains_only_local_daemon_settings() {
 async fn legacy_peer_entries_are_rejected_instead_of_imported() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(
+    std::fs::write(
         &path,
         "peers:\n  - agent_id: ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    addr: 127.0.0.1:7100\n    pubkey: invalid\n",
     )
-    .await
     .expect("write config");
 
     let error = Config::load(&path)
@@ -54,17 +52,13 @@ async fn legacy_peer_entries_are_rejected_instead_of_imported() {
 async fn config_load_rejects_semantically_invalid_values() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "port: 0\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "port: 0\n").expect("write config");
     let error = Config::load(&path)
         .await
         .expect_err("port 0 must not load as a valid config");
     assert!(format!("{error:#}").contains("port 0"), "error: {error:#}");
 
-    tokio::fs::write(&path, "name: \"   \"\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "name: \"   \"\n").expect("write config");
     let error = Config::load(&path)
         .await
         .expect_err("blank name must not load as a valid config");
@@ -90,9 +84,7 @@ fn persisted_config_validate_accepts_defaults_and_boundaries() {
 async fn save_persisted_config_replaces_atomically_and_leaves_no_temp_files() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "name: old\n")
-        .await
-        .expect("seed config");
+    std::fs::write(&path, "name: old\n").expect("seed config");
     let replacement = PersistedConfig {
         name: Some("new".to_string()),
         port: Some(7200),
@@ -122,9 +114,7 @@ async fn save_persisted_config_replaces_atomically_and_leaves_no_temp_files() {
 async fn parse_error_context_is_accurate_without_legacy_peers() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "name: [unclosed\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "name: [unclosed\n").expect("write config");
 
     let error = load_persisted_config(&path)
         .await
@@ -140,9 +130,7 @@ async fn legacy_peer_hint_ignores_field_name_in_source_text() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
     // The rendered parse error quotes this line, comment included.
-    tokio::fs::write(&path, "port: nope # unknown field `peers`\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "port: nope # unknown field `peers`\n").expect("write config");
 
     let error = load_persisted_config(&path)
         .await
@@ -157,9 +145,7 @@ async fn legacy_peer_hint_ignores_field_name_in_source_text() {
 async fn duplicate_keys_are_rejected() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "port: 7200\nport: 7300\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "port: 7200\nport: 7300\n").expect("write config");
 
     load_persisted_config(&path)
         .await
@@ -205,9 +191,7 @@ async fn yaml_semantics_that_changed_with_the_parser_swap() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
     for (document, expected) in cases {
-        tokio::fs::write(&path, document)
-            .await
-            .expect("write config");
+        std::fs::write(&path, document).expect("write config");
         let loaded = load_persisted_config(&path).await;
         match expected {
             Some(expected) => {
