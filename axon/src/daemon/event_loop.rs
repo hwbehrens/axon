@@ -7,9 +7,8 @@
 //!   [`Semaphore`] permit from their respective budgets and run on `send_tasks`.
 //! - Persistent peer mutations (`add_peer`, `remove_peer`) enqueue onto one
 //!   bounded FIFO worker (`peer_edit_tx`) so slow disk saves never stall
-//!   unrelated clients' replies, status queries, disconnect handling, or
-//!   shutdown. Commands pipelined from the same client behind its in-flight
-//!   edit are deferred in FIFO order until that edit finishes.
+//!   unrelated clients; pipelined commands from the same client defer in FIFO
+//!   order until that client's edit finishes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -17,13 +16,18 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use serde_json::Value;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
+use uuid::Uuid;
 
 use crate::discovery::DiscoveryEvent;
-use crate::ipc::{CommandEvent, DaemonReply, IpcCommand, IpcErrorCode, IpcServer};
+use crate::ipc::{
+    CommandEvent, DaemonReply, IpcCommand, IpcErrorCode, IpcReplyKind, IpcSendKind, IpcServer,
+};
+use crate::manifest::Manifest;
 use crate::message::{AgentId, Envelope};
 use crate::peer_directory::OBSERVATION_STALE_TIMEOUT;
 use crate::transport::{InboundReceiver, PairRequest};
@@ -57,6 +61,30 @@ pub(super) struct EventLoopBudgets {
     pub(super) who_can_budget: Arc<Semaphore>,
 }
 
+pub(super) struct EventLoopInputs {
+    pub(super) ctx: DaemonContext,
+    pub(super) cancel: CancellationToken,
+    pub(super) channels: EventLoopChannels,
+    pub(super) budgets: EventLoopBudgets,
+}
+
+struct SendRequest {
+    to: AgentId,
+    kind: IpcSendKind,
+    payload: Value,
+    timeout_secs: Option<u64>,
+    ref_id: Option<Uuid>,
+    req_id: Option<String>,
+}
+
+struct ReplyRequest {
+    request_id: Uuid,
+    peer: Option<AgentId>,
+    kind: IpcReplyKind,
+    payload: Value,
+    req_id: Option<String>,
+}
+
 struct Scheduler {
     ctx: DaemonContext,
     budgets: EventLoopBudgets,
@@ -85,33 +113,27 @@ impl Scheduler {
     }
 
     async fn accept(&mut self, event: CommandEvent) {
-        if self.active_edit_clients.contains(&event.client_id) {
-            let queue = self.deferred_by_client.entry(event.client_id).or_default();
-            if queue.len() >= MAX_DEFERRED_PER_CLIENT {
-                let reply = DaemonReply::Error {
-                    ok: false,
-                    error: IpcErrorCode::SendCapacityExceeded,
-                    message:
-                        "too many commands queued behind an in-flight peer edit; retry shortly"
-                            .to_string(),
-                    req_id: event.command.req_id().map(str::to_string),
-                };
-                if let Err(err) = self.ctx.ipc.send_reply(event.client_id, &reply).await {
-                    warn!(error = %err, "failed sending deferred-command backpressure reply");
-                }
-                return;
-            }
+        if !self.active_edit_clients.contains(&event.client_id) {
+            self.dispatch(event).await;
+            return;
+        }
+        let queue = self.deferred_by_client.entry(event.client_id).or_default();
+        if queue.len() < MAX_DEFERRED_PER_CLIENT {
             queue.push_back(event);
             return;
         }
-        self.dispatch(event).await;
+        let reply = DaemonReply::Error {
+            ok: false,
+            error: IpcErrorCode::SendCapacityExceeded,
+            message: "too many commands queued behind an in-flight peer edit; retry shortly"
+                .to_string(),
+            req_id: event.command.req_id().map(str::to_string),
+        };
+        send_reply_logged(&self.ctx.ipc, event.client_id, &reply, "deferred overflow").await;
     }
 
     async fn on_edit_done(&mut self, client_id: u64) {
         self.active_edit_clients.remove(&client_id);
-        // Guard against the select race where `disconnect_rx` fired before
-        // trailing buffered commands drained from `command_rx`: discard queued
-        // commands if the client is already gone.
         if self.deferred_by_client.contains_key(&client_id)
             && !self
                 .ctx
@@ -167,90 +189,43 @@ impl Scheduler {
                 ref_id,
                 req_id,
             } => {
-                match reserve_permit(
-                    &self.budgets.send_budget,
-                    IpcErrorCode::SendCapacityExceeded.message(),
-                    req_id.clone(),
-                ) {
-                    Ok(permit) => {
-                        let ctx = self.ctx.clone();
-                        self.send_tasks.spawn(async move {
-                            let _permit = permit;
-                            let reply =
-                                send::handle(&ctx, to, kind, payload, timeout_secs, ref_id, req_id)
-                                    .await;
-                            if let Err(err) = ctx.ipc.send_reply(client_id, &reply).await {
-                                warn!(error = %err, "failed sending IPC send reply");
-                            }
-                        });
-                    }
-                    Err(reply) => {
-                        if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                            warn!(error = %err, "failed sending send capacity rejection");
-                        }
-                    }
-                }
+                self.dispatch_send(
+                    client_id,
+                    SendRequest {
+                        to,
+                        kind,
+                        payload,
+                        timeout_secs,
+                        ref_id,
+                        req_id,
+                    },
+                )
+                .await;
             }
             IpcCommand::WhoCan { query, req_id } => {
-                match reserve_permit(
-                    &self.budgets.who_can_budget,
-                    "too many concurrent who_can queries; retry shortly",
-                    req_id.clone(),
-                ) {
-                    Ok(permit) => {
-                        let ctx = self.ctx.clone();
-                        self.send_tasks.spawn(async move {
-                            let _permit = permit;
-                            let reply = capabilities::handle(&ctx, query, req_id).await;
-                            if let Err(err) = ctx.ipc.send_reply(client_id, &reply).await {
-                                warn!(error = %err, "failed sending IPC who_can reply");
-                            }
-                        });
-                    }
-                    Err(reply) => {
-                        if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                            warn!(error = %err, "failed sending who_can capacity rejection");
-                        }
-                    }
-                }
+                self.dispatch_who_can(client_id, query, req_id).await;
             }
             IpcCommand::AddPeer {
                 agent_id,
                 token,
                 req_id,
             } => {
-                self.enqueue_peer_edit(
-                    client_id,
-                    req_id.clone(),
-                    PeerEdit::Add {
-                        agent_id,
-                        token,
-                        req_id,
-                    },
-                )
-                .await;
+                let edit = PeerEdit::Add {
+                    agent_id,
+                    token,
+                    req_id: req_id.clone(),
+                };
+                self.enqueue_peer_edit(client_id, req_id, edit).await;
             }
             IpcCommand::RemovePeer { agent_id, req_id } => {
-                self.enqueue_peer_edit(
-                    client_id,
-                    req_id.clone(),
-                    PeerEdit::Remove { agent_id, req_id },
-                )
-                .await;
+                let edit = PeerEdit::Remove {
+                    agent_id,
+                    req_id: req_id.clone(),
+                };
+                self.enqueue_peer_edit(client_id, req_id, edit).await;
             }
             IpcCommand::Serve { manifest, req_id } => {
-                let reply = match self.ctx.broker.register(client_id, manifest).await {
-                    Ok(()) => DaemonReply::Serving {
-                        ok: true,
-                        serving: true,
-                        req_id,
-                    },
-                    Err(err) => error_reply(broker_failure(err), req_id),
-                };
-                if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                    warn!(error = %err, "failed sending serve reply");
-                }
-                release_lease_if_client_gone(&self.ctx.ipc, &self.ctx.broker, client_id).await;
+                self.dispatch_serve(client_id, manifest, req_id).await;
             }
             IpcCommand::Reply {
                 request_id,
@@ -259,42 +234,126 @@ impl Scheduler {
                 payload,
                 req_id,
             } => {
-                let reply = match self
-                    .ctx
-                    .broker
-                    .reply(client_id, request_id, kind.as_message_kind(), payload, peer)
-                    .await
-                {
-                    Ok(()) => DaemonReply::Replied {
-                        ok: true,
+                self.dispatch_reply(
+                    client_id,
+                    ReplyRequest {
                         request_id,
+                        peer,
+                        kind,
+                        payload,
                         req_id,
                     },
-                    Err(err) => error_reply(broker_failure(err), req_id),
-                };
-                if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                    warn!(error = %err, "failed sending reply ack");
-                }
+                )
+                .await;
             }
             IpcCommand::Peers { req_id } => {
                 let reply = peers::handle_peers(&self.ctx, req_id).await;
-                if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                    warn!(error = %err, "failed sending peers reply");
-                }
+                send_reply_logged(&self.ctx.ipc, client_id, &reply, "peers").await;
             }
             IpcCommand::Status { req_id } => {
                 let reply = peers::handle_status(&self.ctx, req_id).await;
-                if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                    warn!(error = %err, "failed sending status reply");
-                }
+                send_reply_logged(&self.ctx.ipc, client_id, &reply, "status").await;
             }
             IpcCommand::Whoami { req_id } => {
                 let reply = peers::handle_whoami(&self.ctx, req_id);
-                if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                    warn!(error = %err, "failed sending whoami reply");
-                }
+                send_reply_logged(&self.ctx.ipc, client_id, &reply, "whoami").await;
             }
         }
+    }
+
+    async fn dispatch_send(&mut self, client_id: u64, req: SendRequest) {
+        match reserve_permit(
+            &self.budgets.send_budget,
+            IpcErrorCode::SendCapacityExceeded.message(),
+            req.req_id.clone(),
+        ) {
+            Ok(permit) => {
+                let ctx = self.ctx.clone();
+                self.send_tasks.spawn(async move {
+                    let _permit = permit;
+                    let reply = send::handle(
+                        &ctx,
+                        req.to,
+                        req.kind,
+                        req.payload,
+                        req.timeout_secs,
+                        req.ref_id,
+                        req.req_id,
+                    )
+                    .await;
+                    send_reply_logged(&ctx.ipc, client_id, &reply, "send").await;
+                });
+            }
+            Err(reply) => {
+                send_reply_logged(&self.ctx.ipc, client_id, &reply, "send capacity").await;
+            }
+        }
+    }
+
+    async fn dispatch_who_can(
+        &mut self,
+        client_id: u64,
+        query: Option<String>,
+        req_id: Option<String>,
+    ) {
+        match reserve_permit(
+            &self.budgets.who_can_budget,
+            "too many concurrent who_can queries; retry shortly",
+            req_id.clone(),
+        ) {
+            Ok(permit) => {
+                let ctx = self.ctx.clone();
+                self.send_tasks.spawn(async move {
+                    let _permit = permit;
+                    let reply = capabilities::handle(&ctx, query, req_id).await;
+                    send_reply_logged(&ctx.ipc, client_id, &reply, "who_can").await;
+                });
+            }
+            Err(reply) => {
+                send_reply_logged(&self.ctx.ipc, client_id, &reply, "who_can capacity").await;
+            }
+        }
+    }
+
+    async fn dispatch_serve(
+        &self,
+        client_id: u64,
+        manifest: Option<Manifest>,
+        req_id: Option<String>,
+    ) {
+        let reply = match self.ctx.broker.register(client_id, manifest).await {
+            Ok(()) => DaemonReply::Serving {
+                ok: true,
+                serving: true,
+                req_id,
+            },
+            Err(err) => error_reply(broker_failure(err), req_id),
+        };
+        send_reply_logged(&self.ctx.ipc, client_id, &reply, "serve").await;
+        release_lease_if_client_gone(&self.ctx.ipc, &self.ctx.broker, client_id).await;
+    }
+
+    async fn dispatch_reply(&self, client_id: u64, req: ReplyRequest) {
+        let reply = match self
+            .ctx
+            .broker
+            .reply(
+                client_id,
+                req.request_id,
+                req.kind.as_message_kind(),
+                req.payload,
+                req.peer,
+            )
+            .await
+        {
+            Ok(()) => DaemonReply::Replied {
+                ok: true,
+                request_id: req.request_id,
+                req_id: req.req_id,
+            },
+            Err(err) => error_reply(broker_failure(err), req.req_id),
+        };
+        send_reply_logged(&self.ctx.ipc, client_id, &reply, "reply").await;
     }
 
     async fn enqueue_peer_edit(&mut self, client_id: u64, req_id: Option<String>, edit: PeerEdit) {
@@ -309,11 +368,20 @@ impl Scheduler {
                     message: "too many peer updates queued; retry shortly".to_string(),
                     req_id,
                 };
-                if let Err(err) = self.ctx.ipc.send_reply(client_id, &reply).await {
-                    warn!(error = %err, "failed sending peer-edit capacity rejection");
-                }
+                send_reply_logged(&self.ctx.ipc, client_id, &reply, "peer-edit capacity").await;
             }
         }
+    }
+}
+
+async fn send_reply_logged(
+    ipc: &IpcServer,
+    client_id: u64,
+    reply: &DaemonReply,
+    label: &'static str,
+) {
+    if let Err(err) = ipc.send_reply(client_id, reply).await {
+        warn!(label, error = %err, "failed sending IPC reply");
     }
 }
 
@@ -321,13 +389,13 @@ impl Scheduler {
 /// channel close. Returns the in-flight `send_tasks` set for bounded drain;
 /// drops `peer_edit_tx` on return so the FIFO peer-edit worker finishes all
 /// accepted edits and exits cleanly.
-pub(super) async fn run(
-    ctx: DaemonContext,
-    cancel: CancellationToken,
-    mut channels: EventLoopChannels,
-    budgets: EventLoopBudgets,
-    tasks: &mut JoinSet<Result<()>>,
-) -> JoinSet<()> {
+pub(super) async fn run(inputs: EventLoopInputs, tasks: &mut JoinSet<Result<()>>) -> JoinSet<()> {
+    let EventLoopInputs {
+        ctx,
+        cancel,
+        mut channels,
+        budgets,
+    } = inputs;
     let mut stale_interval = tokio::time::interval(Duration::from_secs(5));
     stale_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reconnect_interval = tokio::time::interval(Duration::from_secs(1));
@@ -356,78 +424,146 @@ pub(super) async fn run(
                     warn!(error = %err, "IPC async command task panicked");
                 }
             }
-            inbound = channels.inbound_rx.recv() => match inbound {
-                Ok(envelope) => handle_inbound(&ctx.ipc, &ctx.counters, &envelope).await,
-                Err(broadcast::error::RecvError::Lagged(count)) => {
-                    warn!(
-                        count,
-                        dropped = ctx.transport.inbound_gap_count(),
-                        "inbound transport event gap; clients may have missed events"
-                    );
-                    reconcile_after_lag(&ctx.ipc, &ctx.broker).await;
+            inbound = channels.inbound_rx.recv() => {
+                if !handle_inbound_recv(&ctx, inbound).await {
+                    break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
-            pair_request = channels.pair_request_rx.recv() => match pair_request {
-                Ok(request) => {
-                    handle_pair_request(&ctx.directory, &ctx.ipc, request, &mut candidate_broadcast).await
+            }
+            pair_request = channels.pair_request_rx.recv() => {
+                if !handle_pair_request_recv(&ctx, pair_request, &mut candidate_broadcast).await {
+                    break;
                 }
-                Err(broadcast::error::RecvError::Lagged(count)) => {
-                    warn!(count, "daemon lagged behind rejected handshake observations");
+            }
+            event = channels.discovery_rx.recv(), if discovery_open => {
+                discovery_open = handle_discovery_recv(&ctx, event, &mut candidate_broadcast).await;
+            }
+            disconnected = channels.disconnect_rx.recv() => {
+                if !handle_disconnect_recv(&ctx, &mut scheduler, disconnected).await {
+                    break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
-            event = channels.discovery_rx.recv(), if discovery_open => match event {
-                Some(DiscoveryEvent::Observed(observation)) => {
-                    observe_and_publish(&ctx.directory, &ctx.ipc, observation, &mut candidate_broadcast)
-                        .await
-                }
-                Some(DiscoveryEvent::Lost(id)) => ctx.directory.remove_observation(&id).await,
-                None => {
-                    warn!("discovery event channel closed; continuing without discovery");
-                    discovery_open = false;
-                }
-            },
-            disconnected = channels.disconnect_rx.recv() => match disconnected {
-                Ok(client_id) => {
-                    scheduler.on_client_disconnected(client_id);
-                    ctx.broker.disconnect(client_id).await;
-                }
-                Err(broadcast::error::RecvError::Lagged(count)) => {
-                    warn!(count, "IPC disconnect notifications lagged; reconciling");
-                    reconcile_after_lag(&ctx.ipc, &ctx.broker).await;
-                    scheduler.retain_live_deferred().await;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+            }
             _ = tokio::time::sleep_until(flush_at.into()), if !candidate_broadcast.pending.is_empty() => {
                 let queued = std::mem::take(&mut candidate_broadcast.pending);
                 flush_candidates(&ctx.ipc, queued.into_values()).await;
             }
             _ = stale_interval.tick() => {
-                let removed = ctx
-                    .directory
-                    .expire_observations(Instant::now(), OBSERVATION_STALE_TIMEOUT)
-                    .await;
-                if !removed.is_empty() {
-                    debug!(count = removed.len(), "expired stale peer candidates");
-                }
+                expire_stale_candidates(&ctx).await;
             }
             _ = reconnect_interval.tick() => {
                 ctx.transport.maintain().await;
             }
             completed = tasks.join_next(), if !tasks.is_empty() => {
-                match completed {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(err))) => warn!(error = %err, "daemon background task stopped"),
-                    Some(Err(err)) => warn!(error = %err, "daemon background task panicked"),
-                    None => {}
-                }
+                log_background_task_completion(completed);
             }
         }
     }
 
     scheduler.send_tasks
+}
+
+async fn handle_inbound_recv(
+    ctx: &DaemonContext,
+    inbound: std::result::Result<Arc<Envelope>, broadcast::error::RecvError>,
+) -> bool {
+    match inbound {
+        Ok(envelope) => {
+            handle_inbound(&ctx.ipc, &ctx.counters, &envelope).await;
+            true
+        }
+        Err(broadcast::error::RecvError::Lagged(count)) => {
+            warn!(
+                count,
+                dropped = ctx.transport.inbound_gap_count(),
+                "inbound transport event gap; clients may have missed events"
+            );
+            reconcile_after_lag(&ctx.ipc, &ctx.broker).await;
+            true
+        }
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
+async fn handle_pair_request_recv(
+    ctx: &DaemonContext,
+    pair_request: std::result::Result<PairRequest, broadcast::error::RecvError>,
+    candidate_broadcast: &mut CandidateBroadcast,
+) -> bool {
+    match pair_request {
+        Ok(request) => {
+            handle_pair_request(&ctx.directory, &ctx.ipc, request, candidate_broadcast).await;
+            true
+        }
+        Err(broadcast::error::RecvError::Lagged(count)) => {
+            warn!(
+                count,
+                "daemon lagged behind rejected handshake observations"
+            );
+            true
+        }
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
+async fn handle_discovery_recv(
+    ctx: &DaemonContext,
+    event: Option<DiscoveryEvent>,
+    candidate_broadcast: &mut CandidateBroadcast,
+) -> bool {
+    match event {
+        Some(DiscoveryEvent::Observed(observation)) => {
+            observe_and_publish(&ctx.directory, &ctx.ipc, observation, candidate_broadcast).await;
+            true
+        }
+        Some(DiscoveryEvent::Lost(id)) => {
+            ctx.directory.remove_observation(&id).await;
+            true
+        }
+        None => {
+            warn!("discovery event channel closed; continuing without discovery");
+            false
+        }
+    }
+}
+
+async fn handle_disconnect_recv(
+    ctx: &DaemonContext,
+    scheduler: &mut Scheduler,
+    disconnected: std::result::Result<u64, broadcast::error::RecvError>,
+) -> bool {
+    match disconnected {
+        Ok(client_id) => {
+            scheduler.on_client_disconnected(client_id);
+            ctx.broker.disconnect(client_id).await;
+            true
+        }
+        Err(broadcast::error::RecvError::Lagged(count)) => {
+            warn!(count, "IPC disconnect notifications lagged; reconciling");
+            reconcile_after_lag(&ctx.ipc, &ctx.broker).await;
+            scheduler.retain_live_deferred().await;
+            true
+        }
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
+async fn expire_stale_candidates(ctx: &DaemonContext) {
+    let removed = ctx
+        .directory
+        .expire_observations(Instant::now(), OBSERVATION_STALE_TIMEOUT)
+        .await;
+    if !removed.is_empty() {
+        debug!(count = removed.len(), "expired stale peer candidates");
+    }
+}
+
+fn log_background_task_completion(
+    completed: Option<std::result::Result<Result<()>, tokio::task::JoinError>>,
+) {
+    match completed {
+        Some(Ok(Ok(()))) | None => {}
+        Some(Ok(Err(err))) => warn!(error = %err, "daemon background task stopped"),
+        Some(Err(err)) => warn!(error = %err, "daemon background task panicked"),
+    }
 }
 
 async fn handle_inbound(ipc: &IpcServer, counters: &Counters, envelope: &Envelope) {

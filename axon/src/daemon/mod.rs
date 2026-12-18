@@ -24,7 +24,7 @@ use tracing::{info, warn};
 
 use commands::enrollment::spawn_peer_edit_worker;
 use commands::{Counters, DaemonContext};
-use event_loop::{EventLoopBudgets, EventLoopChannels};
+use event_loop::{EventLoopBudgets, EventLoopChannels, EventLoopInputs};
 use handler_lifecycle::make_response_handler;
 use lockfile::DaemonLock;
 pub use lockfile::{
@@ -32,7 +32,7 @@ pub use lockfile::{
 };
 
 use crate::config::{AxonPaths, Config};
-use crate::discovery::run_mdns_discovery;
+use crate::discovery::{DiscoveryEvent, MdnsAdvertisement, run_mdns_discovery};
 use crate::identity::Identity;
 use crate::ipc::{IpcServer, IpcServerConfig};
 use crate::manifest::ManifestCache;
@@ -83,6 +83,17 @@ pub(crate) async fn run_daemon_with_save_pause(
     run_daemon_inner(opts, Some(save_pause)).await
 }
 
+struct ShutdownState {
+    cancel: CancellationToken,
+    peer_edit_worker: tokio::task::JoinHandle<()>,
+    directory: PeerDirectory,
+    transport: ConnectionManager,
+    send_tasks: JoinSet<()>,
+    tasks: JoinSet<Result<()>>,
+    ipc: IpcServer,
+    daemon_lock: DaemonLock,
+}
+
 async fn run_daemon_inner(
     opts: DaemonOptions,
     #[cfg(test)] save_pause: Option<Arc<crate::peer_directory::SavePause>>,
@@ -98,13 +109,84 @@ async fn run_daemon_inner(
     let port = config.effective_port(opts.port);
     let identity = Identity::load_or_generate(&paths)?;
     let local_agent_id = AgentId::parse(identity.agent_id())?;
-
     if crate::message::now_millis() == 0 {
         anyhow::bail!("system clock appears invalid; configure system time before starting AXON");
     }
-    let cancel = opts.cancel.unwrap_or_default();
+
+    let cancel = opts.cancel.clone().unwrap_or_default();
     let start = Instant::now();
-    let counters = Arc::new(Counters::default());
+    let directory = load_directory(
+        &paths,
+        local_agent_id.clone(),
+        #[cfg(test)]
+        save_pause,
+    )
+    .await?;
+    let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, start).await?;
+    let broker = RequestBroker::new(local_agent_id.clone());
+    let transport = bind_transport(port, &identity, &cancel, &ipc, &broker, &directory).await?;
+
+    let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
+    info!(agent_id = %local_agent_id, port = bound_port, "starting AXON daemon");
+
+    let (discovery_rx, mut tasks) = spawn_background_tasks(
+        &opts,
+        &local_agent_id,
+        &identity,
+        bound_port,
+        cancel.clone(),
+    );
+    let ctx = DaemonContext {
+        ipc: ipc.clone(),
+        directory: directory.clone(),
+        transport: transport.clone(),
+        broker,
+        local_agent_id,
+        counters: Arc::new(Counters::default()),
+        start,
+        manifest_cache: ManifestCache::new(),
+        who_can_gate: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    let (peer_edit_tx, peer_edit_done_rx, peer_edit_worker) = spawn_peer_edit_worker(ctx.clone());
+    let inputs = EventLoopInputs {
+        ctx,
+        cancel: cancel.clone(),
+        channels: EventLoopChannels {
+            command_rx,
+            inbound_rx: subscribe_inbound_counted(&transport),
+            pair_request_rx: transport.subscribe_pair_requests(),
+            disconnect_rx: ipc.subscribe_disconnects(),
+            discovery_rx,
+            peer_edit_tx,
+            peer_edit_done_rx,
+        },
+        budgets: EventLoopBudgets {
+            send_budget: Arc::new(Semaphore::new(
+                opts.max_inflight_sends.unwrap_or(MAX_INFLIGHT_SENDS),
+            )),
+            who_can_budget: Arc::new(Semaphore::new(MAX_INFLIGHT_WHO_CAN)),
+        },
+    };
+
+    let send_tasks = event_loop::run(inputs, &mut tasks).await;
+    shutdown_daemon(ShutdownState {
+        cancel,
+        peer_edit_worker,
+        directory,
+        transport,
+        send_tasks,
+        tasks,
+        ipc,
+        daemon_lock,
+    })
+    .await
+}
+
+async fn load_directory(
+    paths: &AxonPaths,
+    local_agent_id: AgentId,
+    #[cfg(test)] save_pause: Option<Arc<crate::peer_directory::SavePause>>,
+) -> Result<PeerDirectory> {
     #[cfg(test)]
     let store = match save_pause {
         Some(pause) => PeerStore::with_save_pause(paths.peers.clone(), pause),
@@ -112,27 +194,41 @@ async fn run_daemon_inner(
     };
     #[cfg(not(test))]
     let store = PeerStore::new(paths.peers.clone());
-    let directory = PeerDirectory::load(local_agent_id.clone(), store).await?;
+    PeerDirectory::load(local_agent_id, store).await
+}
 
+async fn bind_ipc(
+    paths: &AxonPaths,
+    identity: &Identity,
+    config: &Config,
+    start: Instant,
+) -> Result<(IpcServer, mpsc::Receiver<crate::ipc::CommandEvent>)> {
     let ipc_config = IpcServerConfig {
-        agent_id: local_agent_id.to_string(),
+        agent_id: identity.agent_id().to_string(),
         public_key: identity.public_key_base64().to_string(),
         name: config.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_client_queue: MAX_CLIENT_QUEUE,
         uptime_secs: Arc::new(move || start.elapsed().as_secs()),
     };
-    let (ipc, command_rx) =
-        IpcServer::bind(paths.socket.clone(), MAX_IPC_CLIENTS, ipc_config).await?;
-    let broker = RequestBroker::new(local_agent_id.clone());
-    let response_handler = make_response_handler(ipc.clone(), broker.clone());
+    IpcServer::bind(paths.socket.clone(), MAX_IPC_CLIENTS, ipc_config).await
+}
 
+async fn bind_transport(
+    port: u16,
+    identity: &Identity,
+    cancel: &CancellationToken,
+    ipc: &IpcServer,
+    broker: &RequestBroker,
+    directory: &PeerDirectory,
+) -> Result<ConnectionManager> {
+    let response_handler = make_response_handler(ipc.clone(), broker.clone());
     let bind_addr = format!("0.0.0.0:{port}")
         .parse()
         .context("invalid QUIC bind address")?;
-    let transport = match ConnectionManager::bind_cancellable(
+    match ConnectionManager::bind_cancellable(
         bind_addr,
-        &identity,
+        identity,
         cancel.clone(),
         MAX_CONNECTIONS,
         KEEPALIVE,
@@ -143,134 +239,60 @@ async fn run_daemon_inner(
     )
     .await
     {
-        Ok(transport) => transport,
+        Ok(transport) => Ok(transport),
         Err(error) => {
             if let Err(cleanup_error) = ipc.shutdown().await {
                 warn!(error = %cleanup_error, "failed cleaning IPC after transport startup error");
             }
-            return Err(error);
+            Err(error)
         }
-    };
+    }
+}
 
-    let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
-    info!(agent_id = %local_agent_id, port = bound_port, "starting AXON daemon");
-
-    let inbound_rx = subscribe_inbound_counted(&transport);
-    let pair_request_rx = transport.subscribe_pair_requests();
-    let disconnect_rx = ipc.subscribe_disconnects();
+fn spawn_background_tasks(
+    opts: &DaemonOptions,
+    local_agent_id: &AgentId,
+    identity: &Identity,
+    bound_port: u16,
+    cancel: CancellationToken,
+) -> (mpsc::Receiver<DiscoveryEvent>, JoinSet<Result<()>>) {
     let (discovery_tx, discovery_rx) = mpsc::channel(256);
     let mut tasks = JoinSet::new();
     tasks.spawn(wait_for_shutdown_signal(cancel.clone()));
     if !opts.disable_mdns {
-        let discovery_cancel = cancel.clone();
-        let advertised_id = local_agent_id.clone();
-        let advertised_key = identity.public_key_base64().to_string();
-        tasks.spawn(async move {
-            run_mdns_discovery(
-                advertised_id,
-                advertised_key,
-                bound_port,
-                discovery_tx,
-                discovery_cancel,
-            )
-            .await
-        });
+        let advertisement = MdnsAdvertisement {
+            agent_id: local_agent_id.clone(),
+            pubkey: identity.public_key_base64().to_string(),
+            port: bound_port,
+        };
+        tasks.spawn(run_mdns_discovery(advertisement, discovery_tx, cancel));
     }
-
-    let ctx = DaemonContext {
-        ipc: ipc.clone(),
-        directory: directory.clone(),
-        transport: transport.clone(),
-        broker: broker.clone(),
-        local_agent_id: local_agent_id.clone(),
-        counters: counters.clone(),
-        start,
-        manifest_cache: ManifestCache::new(),
-        who_can_gate: Arc::new(tokio::sync::Mutex::new(())),
-    };
-    let (peer_edit_tx, peer_edit_done_rx, peer_edit_worker) = spawn_peer_edit_worker(ctx.clone());
-    let budgets = EventLoopBudgets {
-        send_budget: Arc::new(Semaphore::new(
-            opts.max_inflight_sends.unwrap_or(MAX_INFLIGHT_SENDS),
-        )),
-        who_can_budget: Arc::new(Semaphore::new(MAX_INFLIGHT_WHO_CAN)),
-    };
-    let channels = EventLoopChannels {
-        command_rx,
-        inbound_rx,
-        pair_request_rx,
-        disconnect_rx,
-        discovery_rx,
-        peer_edit_tx,
-        peer_edit_done_rx,
-    };
-
-    let send_tasks = event_loop::run(ctx, cancel.clone(), channels, budgets, &mut tasks).await;
-
-    shutdown_daemon(
-        cancel,
-        peer_edit_worker,
-        directory,
-        transport,
-        send_tasks,
-        tasks,
-        ipc,
-        daemon_lock,
-    )
-    .await
+    (discovery_rx, tasks)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn shutdown_daemon(
-    cancel: CancellationToken,
-    mut peer_edit_worker: tokio::task::JoinHandle<()>,
-    directory: PeerDirectory,
-    transport: ConnectionManager,
-    mut send_tasks: JoinSet<()>,
-    mut tasks: JoinSet<Result<()>>,
-    ipc: IpcServer,
-    mut daemon_lock: DaemonLock,
-) -> Result<()> {
+async fn shutdown_daemon(mut state: ShutdownState) -> Result<()> {
     info!("shutting down AXON daemon");
-    cancel.cancel();
+    state.cancel.cancel();
 
-    // `event_loop::run` dropped `peer_edit_tx`, so the FIFO worker drains
-    // every accepted edit and revocation teardown before exiting. On timeout,
-    // aborting `peer_edit_worker` stops queued follow-up edits, and
-    // `directory.wait_pending_saves` checks whether a `save_sync` blocking
-    // task is still active; if so, keep `daemon.pid` locked until process exit
-    // so no successor daemon can race the delayed rename.
-    let mut edit_drain_error: Option<anyhow::Error> = None;
-    match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut peer_edit_worker).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            warn!(error = %err, "peer-edit worker panicked during shutdown");
-            edit_drain_error = Some(anyhow::anyhow!("peer-edit worker panicked: {err}"));
-        }
-        Err(_) => {
-            warn!("timed out draining in-flight peer edits during shutdown; aborting worker");
-            peer_edit_worker.abort();
-            let _ = peer_edit_worker.await;
-            edit_drain_error = Some(anyhow::anyhow!(
-                "timed out draining in-flight peer edits during shutdown"
-            ));
-        }
-    }
-    let saves_drained = directory.wait_pending_saves(Duration::from_secs(1)).await;
+    let edit_drain_error = drain_peer_edit_worker(&mut state.peer_edit_worker).await;
+    let saves_drained = state
+        .directory
+        .wait_pending_saves(Duration::from_secs(1))
+        .await;
 
-    transport.close_all().await;
-    drain_join_set(&mut send_tasks, Duration::from_secs(2)).await;
-    drain_join_set(&mut tasks, Duration::from_secs(2)).await;
-    let cleanup_result = ipc.shutdown().await;
+    state.transport.close_all().await;
+    drain_join_set(&mut state.send_tasks, Duration::from_secs(2)).await;
+    drain_join_set(&mut state.tasks, Duration::from_secs(2)).await;
+    let cleanup_result = state.ipc.shutdown().await;
     if saves_drained {
-        if let Err(err) = daemon_lock.release() {
+        if let Err(err) = state.daemon_lock.release() {
             warn!(error = %err, "failed to remove daemon lock file");
         }
     } else {
         warn!(
             "a peer-store save is still in flight during shutdown; keeping daemon.pid flock held until process exit"
         );
-        std::mem::forget(daemon_lock);
+        std::mem::forget(state.daemon_lock);
     }
     cleanup_result?;
     if let Some(err) = edit_drain_error {
@@ -278,6 +300,24 @@ async fn shutdown_daemon(
     }
     info!("shutdown complete");
     Ok(())
+}
+
+async fn drain_peer_edit_worker(worker: &mut tokio::task::JoinHandle<()>) -> Option<anyhow::Error> {
+    match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut *worker).await {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => {
+            warn!(error = %err, "peer-edit worker panicked during shutdown");
+            Some(anyhow::anyhow!("peer-edit worker panicked: {err}"))
+        }
+        Err(_) => {
+            warn!("timed out draining in-flight peer edits during shutdown; aborting worker");
+            worker.abort();
+            let _ = worker.await;
+            Some(anyhow::anyhow!(
+                "timed out draining in-flight peer edits during shutdown"
+            ))
+        }
+    }
 }
 
 async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>, timeout: Duration) {

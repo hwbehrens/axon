@@ -106,14 +106,47 @@ impl ServiceTracker {
             .observations_by_service
             .remove(&fullname)
             .unwrap_or_default();
-        // Unindex the previous set first so a service's own observations do
-        // not consume its Agent ID's budget while it refreshes.
         self.unindex(&previous);
         let previous_ids: BTreeSet<_> = previous.keys().cloned().collect();
 
         // Filter against per-agent capacity BEFORE any oldest-service eviction:
         // a service whose observations are empty or all budget-dropped must
         // never evict a live peer or insert an empty placeholder entry.
+        let (kept, kept_ids) = self.admit_observations(&fullname, observations);
+        if kept.is_empty() {
+            if !newly_tracked {
+                self.insertion_order.retain(|name| name != &fullname);
+            }
+            return previous_ids.into_iter().map(DiscoveryEvent::Lost).collect();
+        }
+
+        let mut events = if newly_tracked {
+            self.evict_oldest_if_full()
+        } else {
+            Vec::new()
+        };
+        events.extend(
+            previous_ids
+                .difference(&kept_ids)
+                .cloned()
+                .map(DiscoveryEvent::Lost),
+        );
+        events.extend(kept.values().cloned().map(DiscoveryEvent::Observed));
+        self.observations_by_service.insert(fullname.clone(), kept);
+        if newly_tracked {
+            self.insertion_order.push_back(fullname);
+        }
+        events
+    }
+
+    fn admit_observations(
+        &mut self,
+        fullname: &str,
+        observations: Vec<PeerObservation>,
+    ) -> (
+        BTreeMap<ObservationId, PeerObservation>,
+        BTreeSet<ObservationId>,
+    ) {
         let mut kept = BTreeMap::new();
         let mut kept_ids = BTreeSet::new();
         let mut dropped = 0usize;
@@ -136,58 +169,42 @@ impl ServiceTracker {
         }
         if dropped > 0 {
             debug!(
-                service = %sanitize_display_name(&fullname),
+                service = %sanitize_display_name(fullname),
                 dropped,
                 cap = MAX_OBSERVATIONS_PER_PEER,
                 "mDNS observation budget reached; extra endpoints dropped"
             );
         }
+        (kept, kept_ids)
+    }
 
-        if kept.is_empty() {
-            if !newly_tracked {
-                self.insertion_order.retain(|name| name != &fullname);
-            }
-            return previous_ids.into_iter().map(DiscoveryEvent::Lost).collect();
+    fn evict_oldest_if_full(&mut self) -> Vec<DiscoveryEvent> {
+        if self.observations_by_service.len() < MAX_TRACKED_SERVICES {
+            return Vec::new();
         }
-
-        let mut events = Vec::new();
-        if newly_tracked && self.observations_by_service.len() >= MAX_TRACKED_SERVICES {
-            let evicted = loop {
-                match self.insertion_order.pop_front() {
-                    Some(name) if self.observations_by_service.contains_key(&name) => {
-                        break Some(name);
-                    }
-                    Some(_) => continue,
-                    None => break None,
-                }
-            };
-            if let Some(evicted) = evicted {
-                debug!(
-                    service = %sanitize_display_name(&evicted),
-                    capacity = MAX_TRACKED_SERVICES,
-                    "mDNS service tracking at capacity; evicting oldest"
-                );
-                let evicted_obs = self
-                    .observations_by_service
-                    .remove(&evicted)
-                    .unwrap_or_default();
-                self.unindex(&evicted_obs);
-                events.extend(evicted_obs.into_keys().map(DiscoveryEvent::Lost));
-            }
-        }
-
-        events.extend(
-            previous_ids
-                .difference(&kept_ids)
-                .cloned()
-                .map(DiscoveryEvent::Lost),
+        let Some(evicted) = self.pop_oldest_live_service() else {
+            return Vec::new();
+        };
+        debug!(
+            service = %sanitize_display_name(&evicted),
+            capacity = MAX_TRACKED_SERVICES,
+            "mDNS service tracking at capacity; evicting oldest"
         );
-        events.extend(kept.values().cloned().map(DiscoveryEvent::Observed));
-        self.observations_by_service.insert(fullname.clone(), kept);
-        if newly_tracked {
-            self.insertion_order.push_back(fullname);
+        let evicted_obs = self
+            .observations_by_service
+            .remove(&evicted)
+            .unwrap_or_default();
+        self.unindex(&evicted_obs);
+        evicted_obs.into_keys().map(DiscoveryEvent::Lost).collect()
+    }
+
+    fn pop_oldest_live_service(&mut self) -> Option<String> {
+        while let Some(name) = self.insertion_order.pop_front() {
+            if self.observations_by_service.contains_key(&name) {
+                return Some(name);
+            }
         }
-        events
+        None
     }
 
     /// Drop a service after `ServiceRemoved`, emitting `Lost` for its live
@@ -243,33 +260,21 @@ pub enum DiscoveryEvent {
     Lost(ObservationId),
 }
 
+/// Local agent identity and listen port advertised via Bonjour/mDNS.
+#[derive(Debug, Clone)]
+pub struct MdnsAdvertisement {
+    pub agent_id: AgentId,
+    pub pubkey: String,
+    pub port: u16,
+}
+
 pub async fn run_mdns_discovery(
-    local_agent_id: AgentId,
-    local_pubkey: String,
-    port: u16,
+    advertisement: MdnsAdvertisement,
     tx: mpsc::Sender<DiscoveryEvent>,
     cancel: CancellationToken,
 ) -> Result<()> {
     let mdns = ServiceDaemon::new().context("failed to start mDNS daemon")?;
-    let instance_name = format!("axon-{}", local_agent_id);
-    let hostname = format!("{instance_name}.local.");
-    let properties = [
-        ("agent_id", local_agent_id.as_str()),
-        ("pubkey", local_pubkey.as_str()),
-    ];
-    let service = ServiceInfo::new(
-        SERVICE_TYPE,
-        &instance_name,
-        &hostname,
-        "",
-        port,
-        &properties[..],
-    )
-    .context("failed to build mDNS service info")?
-    .enable_addr_auto();
-    let advertisement = service.get_fullname().to_string();
-    mdns.register(service)
-        .context("failed to register mDNS advertisement")?;
+    let fullname = register_advertisement(&mdns, &advertisement)?;
     let receiver = mdns
         .browse(SERVICE_TYPE)
         .context("failed to start mDNS browse")?;
@@ -277,93 +282,122 @@ pub async fn run_mdns_discovery(
     let mut refresh_interval = tokio::time::interval(MDNS_REFRESH_INTERVAL);
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    'run: loop {
+    loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = refresh_interval.tick() => {
                 // Unchanged records never produce another `ServiceResolved`
-                // (mdns-sd 0.21.5); replaying the cached observations with a
-                // fresh timestamp is what keeps live peers from expiring.
-                for event in tracker.refresh_events(Instant::now()) {
-                    if tx.send(event).await.is_err() {
-                        break 'run;
-                    }
+                // (mdns-sd 0.21.5); replaying cached observations with a fresh
+                // timestamp keeps live peers from expiring.
+                if !forward_events(&tx, tracker.refresh_events(Instant::now())).await {
+                    break;
                 }
             }
             event = receiver.recv_async() => {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(err) => {
-                        warn!(error = %err, "mDNS browse channel closed");
-                        break;
-                    }
+                let Ok(event) = event else {
+                    warn!("mDNS browse channel closed");
+                    break;
                 };
-                match event {
-                    ServiceEvent::ServiceResolved(info) => {
-                        let fullname = info.get_fullname().to_string();
-                        match parse_resolved_service(&local_agent_id, info.as_ref()) {
-                            Ok(observations) => {
-                                for event in tracker.observe_resolution(fullname, observations) {
-                                    if tx.send(event).await.is_err() {
-                                        break 'run;
-                                    }
-                                }
-                            }
-                            // Hostile advertisements are common on a busy or
-                            // adversarial link; keep the reason debuggable
-                            // without per-record default-level spam.
-                            Err(err) => debug!(error = %err, "rejected invalid mDNS observation"),
-                        }
-                    }
-                    ServiceEvent::ServiceRemoved(_service_type, fullname) => {
-                        for event in tracker.remove_service(&fullname) {
-                            if tx.send(event).await.is_err() {
-                                break 'run;
-                            }
-                        }
-                    }
-                    other => debug!(event = ?other, "ignoring non-resolved mDNS event"),
+                let events = translate_mdns_event(&advertisement.agent_id, &mut tracker, event);
+                if !forward_events(&tx, events).await {
+                    break;
                 }
             }
         }
     }
 
-    withdraw_and_shutdown(&mdns, &advertisement).await;
+    withdraw_and_shutdown(&mdns, &fullname).await;
     Ok(())
 }
 
-/// Withdraw this daemon's advertisement and stop the mDNS daemon cleanly.
-///
-/// `mdns-sd` multicasts a goodbye packet while handling `unregister`, so
-/// awaiting the acknowledgement is what guarantees the withdrawal actually
-/// happened before the sockets close. Both waits are bounded: daemon shutdown
-/// only budgets a few seconds for child tasks, and a missing acknowledgement
-/// must never wedge it.
-async fn withdraw_and_shutdown(mdns: &ServiceDaemon, fullname: &str) {
-    match mdns.unregister(fullname) {
-        Ok(ack) => {
-            if tokio::time::timeout(MDNS_TEARDOWN_ACK_TIMEOUT, ack.recv_async())
-                .await
-                .is_err()
-            {
-                debug!(
-                    service = %sanitize_display_name(fullname),
-                    "timed out waiting for mDNS unregister acknowledgement"
-                );
+fn register_advertisement(mdns: &ServiceDaemon, ad: &MdnsAdvertisement) -> Result<String> {
+    let instance_name = format!("axon-{}", ad.agent_id);
+    let hostname = format!("{instance_name}.local.");
+    let properties = [
+        ("agent_id", ad.agent_id.as_str()),
+        ("pubkey", ad.pubkey.as_str()),
+    ];
+    let service = ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance_name,
+        &hostname,
+        "",
+        ad.port,
+        &properties[..],
+    )
+    .context("failed to build mDNS service info")?
+    .enable_addr_auto();
+    let fullname = service.get_fullname().to_string();
+    mdns.register(service)
+        .context("failed to register mDNS advertisement")?;
+    Ok(fullname)
+}
+
+fn translate_mdns_event(
+    local_agent_id: &AgentId,
+    tracker: &mut ServiceTracker,
+    event: ServiceEvent,
+) -> Vec<DiscoveryEvent> {
+    match event {
+        ServiceEvent::ServiceResolved(info) => {
+            let fullname = info.get_fullname().to_string();
+            match parse_resolved_service(local_agent_id, info.as_ref()) {
+                Ok(observations) => tracker.observe_resolution(fullname, observations),
+                Err(err) => {
+                    debug!(error = %err, "rejected invalid mDNS observation");
+                    Vec::new()
+                }
             }
         }
-        Err(err) => debug!(error = %err, "mDNS unregister request rejected"),
+        ServiceEvent::ServiceRemoved(_service_type, fullname) => tracker.remove_service(&fullname),
+        other => {
+            debug!(event = ?other, "ignoring non-resolved mDNS event");
+            Vec::new()
+        }
     }
-    match mdns.shutdown() {
-        Ok(status) => {
-            if tokio::time::timeout(MDNS_TEARDOWN_ACK_TIMEOUT, status.recv_async())
-                .await
-                .is_err()
-            {
-                debug!("timed out waiting for mDNS daemon shutdown acknowledgement");
-            }
+}
+
+async fn forward_events(tx: &mpsc::Sender<DiscoveryEvent>, events: Vec<DiscoveryEvent>) -> bool {
+    for event in events {
+        if tx.send(event).await.is_err() {
+            return false;
         }
-        Err(err) => debug!(error = %err, "mDNS shutdown request rejected"),
+    }
+    true
+}
+
+/// Withdraw this daemon's advertisement and stop the mDNS daemon cleanly.
+async fn withdraw_and_shutdown(mdns: &ServiceDaemon, fullname: &str) {
+    await_mdns_ack(
+        mdns.unregister(fullname),
+        "unregister",
+        Some(sanitize_display_name(fullname)),
+    )
+    .await;
+    await_mdns_ack(mdns.shutdown(), "shutdown", None).await;
+}
+
+async fn await_mdns_ack<T, E: std::fmt::Display>(
+    result: std::result::Result<mdns_sd::Receiver<T>, E>,
+    phase: &'static str,
+    service: Option<String>,
+) {
+    let ack = match result {
+        Ok(ack) => ack,
+        Err(err) => {
+            debug!(phase, error = %err, "mDNS teardown request rejected");
+            return;
+        }
+    };
+    if tokio::time::timeout(MDNS_TEARDOWN_ACK_TIMEOUT, ack.recv_async())
+        .await
+        .is_err()
+    {
+        debug!(
+            phase,
+            ?service,
+            "timed out waiting for mDNS acknowledgement"
+        );
     }
 }
 

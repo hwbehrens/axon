@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use axon::config::AxonPaths;
-use axon::discovery::{DiscoveryEvent, run_mdns_discovery};
+use axon::discovery::{DiscoveryEvent, MdnsAdvertisement, run_mdns_discovery};
 use axon::identity::Identity;
 use axon::message::AgentId;
 use axon::peer_directory::{ObserveOutcome, PeerDirectory, PeerObservation, PeerStore, PeerTrust};
@@ -154,16 +154,20 @@ async fn live_bonjour_discovers_candidates_before_explicit_enrollment() {
     let cancel_a = CancellationToken::new();
     let cancel_b = CancellationToken::new();
     let task_a = tokio::spawn(run_mdns_discovery(
-        agent_a,
-        identity_a.public_key_base64().to_owned(),
-        free_port(),
+        MdnsAdvertisement {
+            agent_id: agent_a,
+            pubkey: identity_a.public_key_base64().to_owned(),
+            port: free_port(),
+        },
         sender_a,
         cancel_a.clone(),
     ));
     let task_b = tokio::spawn(run_mdns_discovery(
-        agent_b,
-        identity_b.public_key_base64().to_owned(),
-        free_port(),
+        MdnsAdvertisement {
+            agent_id: agent_b,
+            pubkey: identity_b.public_key_base64().to_owned(),
+            port: free_port(),
+        },
         sender_b,
         cancel_b.clone(),
     ));

@@ -62,9 +62,8 @@ fn pull_from_superseded_connection_is_discarded_not_cached() {
 
     let stored = record_pulled_manifest(
         &cache,
-        peer.clone(),
-        old_conn,
-        Some(new_conn),
+        &peer,
+        (old_conn, Some(new_conn)),
         manifest_with_services(&[("old_svc", "stale")]),
     );
     assert!(!stored, "pull from superseded connection must be rejected");
@@ -73,18 +72,16 @@ fn pull_from_superseded_connection_is_discarded_not_cached() {
 
     let stored = record_pulled_manifest(
         &cache,
-        peer.clone(),
-        new_conn,
-        None,
+        &peer,
+        (new_conn, None),
         manifest_with_services(&[("old_svc", "stale")]),
     );
     assert!(!stored);
 
     let stored = record_pulled_manifest(
         &cache,
-        peer.clone(),
-        new_conn,
-        Some(new_conn),
+        &peer,
+        (new_conn, Some(new_conn)),
         manifest_with_services(&[("new_svc", "fresh")]),
     );
     assert!(stored);
