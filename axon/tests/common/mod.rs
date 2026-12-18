@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -17,6 +17,30 @@ use tokio::task::JoinHandle;
 /// Startup attempts before giving up on a probed port that another host
 /// process took between `free_port` and the daemon's UDP bind.
 pub const PORT_BIND_ATTEMPTS: usize = 3;
+
+/// Locate the built `axon` binary for black-box CLI contract tests.
+pub fn axon_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("CARGO_BIN_EXE_axon") {
+        return PathBuf::from(bin);
+    }
+
+    let current = std::env::current_exe().expect("resolve current test executable");
+    let debug_dir = current
+        .parent()
+        .and_then(Path::parent)
+        .expect("resolve target debug dir");
+    let fallback = if cfg!(windows) {
+        debug_dir.join("axon.exe")
+    } else {
+        debug_dir.join("axon")
+    };
+    assert!(
+        fallback.exists(),
+        "failed to locate axon binary via CARGO_BIN_EXE_axon and fallback path {}",
+        fallback.display()
+    );
+    fallback
+}
 
 /// Bind-and-release an ephemeral UDP port, remembering every handed-out port
 /// for the lifetime of the test binary so parallel tests never collide.

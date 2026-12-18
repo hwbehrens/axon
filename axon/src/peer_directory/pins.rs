@@ -1,7 +1,5 @@
 //! The published pinning snapshot: the read-only trust view consumed by the
 //! TLS verifiers and the connection-admission gate.
-//!
-//! Split from `mod.rs` for file-length limits.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock as StdRwLock};

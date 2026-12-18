@@ -23,9 +23,9 @@ enrollment. Only exercising a service validates a claim.
 ## Non-obvious rules
 
 - The *daemon never authors* a manifest. The IPC handler publishes one at
-  `serve` time; `RequestBroker` stores it with the lease; the broker's
-  `describe` submodule answers inbound describes from it without waking the
-  handler.
+  `serve` time; `RequestBroker` (`axon/src/request_broker/mod.rs`) stores it
+  with the lease and answers inbound `describe` requests from it without
+  waking the handler.
 - `describe` bypasses the completed-response tombstone cache: it is
   side-effect free, so a fresh answer is always correct across manifest
   refreshes.

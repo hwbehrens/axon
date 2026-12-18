@@ -30,9 +30,9 @@ test: test-all
 fmt:
 	cargo fmt
 
-# Lint (must be warning-free)
+# Lint (must be warning-free across all targets and optional features)
 lint:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 # Type check only (fast)
 check:

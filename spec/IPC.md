@@ -265,7 +265,7 @@ blocks `who_can`, and parked `who_can` work is bounded.
 | `handler_busy` | Another IPC connection owns the handler lease. |
 | `not_handler` | The client attempted a handler-only operation without the lease. |
 | `request_not_found` | Request is unknown, expired, disconnected, or already completed. |
-| `send_capacity_exceeded` | A daemon concurrency budget is exhausted: the outbound send budget or the in-flight `who_can` query budget. Only the excess command (`send` or `who_can`) is rejected; all other commands remain served. Retry shortly. |
+| `send_capacity_exceeded` | A daemon concurrency or per-client queueing budget is exhausted: outbound sends, in-flight `who_can` queries, the bounded FIFO peer-edit queue (`add_peer`/`remove_peer`), or commands pipelined behind an in-flight peer edit on the same client. Retry shortly. |
 | `internal_error` | Unexpected daemon or persistence failure. |
 
 A `timeout` whose budget expired after payload bytes may already have been

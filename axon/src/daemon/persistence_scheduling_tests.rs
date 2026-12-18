@@ -8,8 +8,9 @@
 //! 3. Shutdown drains already-accepted edits (and revocation teardown) before
 //!    releasing `daemon.pid` and exiting.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -59,11 +60,7 @@ impl PausedDaemon {
                 .await
                 .expect("seed enroll");
             }
-            let port = std::net::UdpSocket::bind("127.0.0.1:0")
-                .expect("probe port")
-                .local_addr()
-                .expect("local addr")
-                .port();
+            let port = unique_free_port();
             let pause = Arc::new(SavePause::default());
             let cancel = CancellationToken::new();
             let task = tokio::spawn(run_daemon_with_save_pause(
@@ -113,6 +110,21 @@ impl PausedDaemon {
             .expect("daemon shutdown timeout")
             .expect("daemon task")
             .expect("daemon result");
+    }
+}
+
+fn unique_free_port() -> u16 {
+    static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("probe port")
+            .local_addr()
+            .expect("local addr")
+            .port();
+        if claimed.lock().expect("port set").insert(port) {
+            return port;
+        }
     }
 }
 

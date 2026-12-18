@@ -130,7 +130,7 @@ Will the code remain easy to change safely?
 - Consistent error types/contexts.
 - Minimal duplication; shared logic centralized appropriately.
 - Changes fit existing module boundaries (message/transport/daemon/ipc/discovery/etc.).
-- **File size constraint honored**: Rust source files stay <= 500 lines; split modules when approaching.
+- **File cohesion guardrail honored**: Rust source files stay under the 1,000-line CI monolith guardrail and split along responsibility boundaries.
 
 **Typical deductions**
 - Oversized files; ad-hoc JSON construction where typed structs prevent mistakes; broad refactors mixed with functional changes.
@@ -141,7 +141,7 @@ Will the code remain easy to change safely?
 Does the change integrate cleanly with the repo workflow?
 
 **Check:**
-- `cargo fmt`, `cargo clippy -- -D warnings`, and full tests pass (or `make verify` in `axon/`).
+- `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings`, and full tests pass (or `make verify` in `axon/`).
 - No new warnings; no ignored tests without explicit justification.
 - No accidental debug artifacts; no dead code; no TODO left behind in critical paths.
 

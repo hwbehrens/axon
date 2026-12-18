@@ -21,5 +21,5 @@ Exactly one terminal outcome > bounded state > handler convenience.
 
 ## Test targets
 
-- Unit: module-local tests in `mod.rs`
+- Unit: `tests.rs`, `replay_tests.rs`, `describe_tests.rs`
 - Integration/spec: `axon/tests/integration.rs`, `axon/tests/spec_compliance.rs`

@@ -44,7 +44,7 @@ AXON is purpose-built for agents talking to agents. It's structured, authenticat
 Agent ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON Daemon ←→ [Unix Socket IPC] ←→ Agent
 ```
 
-Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.95 MiB RSS with `--disable-mdns`, 7.09 MiB RSS with mDNS enabled, ~0.0% idle CPU, 6.97 MiB binary; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
+Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.88 MiB RSS with `--disable-mdns`, 7.03 MiB RSS with mDNS enabled, ~0.0% idle CPU, 6.94 MiB binary; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
 
 - **Identity** — Ed25519 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `ed25519.` plus the first 16 bytes of SHA-256(public key), lowercase hex-encoded. Self-signed X.509 cert for QUIC/TLS 1.3.
 - **Discovery** — Bonjour/mDNS finds LAN candidates; candidates remain untrusted until explicitly enrolled.
@@ -303,8 +303,13 @@ These are compile-time constants and cannot be changed via configuration.
 | `MAX_COMPLETED_CACHE_BYTES` | `4 MiB` | `request_broker/mod.rs` | Aggregate byte budget for the completed-response replay cache. |
 | `DIAL_TIMEOUT` | `10s` | `transport/mod.rs` | Maximum time for a single outbound QUIC dial including handshake. Also bounds how long a fresh preferred-direction candidate may replace a healthy connection-slot incumbent (the simultaneous cross-dial race window). |
 | `MAX_TRACKED_SERVICES` | `1024` | `discovery/mod.rs` | Maximum mDNS service instances tracked for stale-observation diffing; overflow evicts the oldest-inserted service and emits lost events. |
+| `MDNS_REFRESH_INTERVAL` | `30s` | `discovery/mod.rs` | Re-emission cadence for unchanged mDNS records so live peers do not expire at `OBSERVATION_STALE_TIMEOUT`. |
+| `MAX_DISPLAY_NAME_BYTES` | `128` | `discovery/mod.rs` | Maximum UTF-8 bytes retained from an advertised mDNS display name after control-character sanitization. |
+| `MAX_IDENTITY_KEY_BYTES` | `4096` | `identity/mod.rs` | Hard read cap on `identity.key` before base64 decoding. |
 | `MAX_REQUEST_TIMEOUT_SECS` | `3600` | `daemon/commands/send.rs` | Upper bound for caller-supplied `timeout_secs`; larger values are rejected with `invalid_command` instead of overflowing deadline arithmetic. |
 | `PAIR_REQUEST_LOG_WINDOW` | `30s` | `transport/tls.rs` | Rate-limit window for repeated unknown-peer pairing events. |
+| `MAX_PAIR_REQUEST_SEEN` | `256` | `transport/tls.rs` | Hard entry cap on unknown peer IDs tracked for pairing-hint rate limiting (O(1) oldest eviction). |
+| `CANDIDATE_BROADCAST_INTERVAL` | `50ms` | `daemon/candidates.rs` | Rate-limit coalescing window for untrusted peer-candidate IPC broadcasts. |
 | `daemon.pid` (state-root file) | `daemon.pid` | `config/mod.rs` (`AxonPaths::daemon_lock`) | Runtime lock file used for single-instance enforcement. |
 | `MAX_IPC_CLIENTS` | `64` | `daemon/mod.rs` | Maximum simultaneous IPC client connections. |
 | `IPC_OVERLONG_DRAIN_TIMEOUT` | `2s` | `ipc/client_handler.rs` | Maximum time to drain an overlong IPC line before closing the client so the error reply can be delivered. |
@@ -332,8 +337,8 @@ These are compile-time constants and cannot be changed via configuration.
 | `MAX_ACQUIRE_ATTEMPTS` | `8` | `daemon/lockfile.rs` | Bounded retries when acquiring the `daemon.pid` lock; real acquisition succeeds on the first attempt. |
 | `MAX_RELEASE_CAPTURE_ATTEMPTS` | `8` | `daemon/lockfile.rs` | Bounded private recovery names tried while capturing the `daemon.pid` entry during release; exhaustion fails the release instead of unlinking another process's file. |
 | Maximum reconnect backoff | `30s` | `transport/reconnect.rs` | Maximum delay between versioned reconnect attempts. |
-| Stale cleanup interval | `5s` | `daemon/mod.rs` | How often the daemon checks for and removes stale discovered peers. |
-| Reconnect interval | `1s` | `daemon/mod.rs` | How often the daemon checks for peers needing reconnection. |
+| Stale cleanup interval | `5s` | `daemon/event_loop.rs` | How often the daemon checks for and removes stale discovered peers. |
+| Reconnect interval | `1s` | `daemon/event_loop.rs` | How often the daemon checks for peers needing reconnection. |
 | Initial reconnect backoff | `1s` | `transport/reconnect.rs` | Delay after the first failed reconnect attempt; doubles to 30s. |
 
 ## Documentation

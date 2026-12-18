@@ -43,11 +43,10 @@ pub struct PeerDirectory {
     /// every captured handle on a stale snapshot.
     pins: PinningSnapshotHandle,
     store: PeerStore,
-    /// Transaction gate for persistent edits (see `persistence.rs`): held
-    /// across build, save, and apply so save-plus-commit pairs are totally
-    /// ordered. Lock ordering is strictly gate -> state lock; no path takes
-    /// a state lock and then the gate. Disk I/O still never runs under the
-    /// state lock itself.
+    /// Transaction gate for persistent edits: held across build, save, and
+    /// apply so save-plus-commit pairs are totally ordered. Lock ordering is
+    /// strictly gate -> state lock; no path takes a state lock and then the
+    /// gate. Disk I/O still never runs under the state lock itself.
     save_lock: Arc<SaveMutex<()>>,
 }
 

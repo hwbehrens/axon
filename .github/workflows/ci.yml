@@ -89,10 +89,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: axon
-      # Keep CI aligned with `make lint`: --all-targets also lints tests and
-      # benches. The separate axon/fuzz package is not part of this workspace;
-      # the fuzz job compiles and runs it.
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Keep CI aligned with `make lint`: --all-targets --all-features also
+      # lints tests, benches, and optional features like `generate-docs`. The
+      # separate axon/fuzz package is not part of this workspace; the fuzz job
+      # compiles and runs it.
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
         working-directory: axon
 
   # Keeps both lockfiles advisory-clean (CONTRIBUTING.md § Security).

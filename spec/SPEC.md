@@ -264,7 +264,7 @@ CLI execution contracts:
 - Exit code `0`: success.
 - Exit code `1`: local/runtime failure after argument parsing (I/O, socket connect, decode).
 - Exit code `2`: CLI parse/usage failure (Clap), daemon/application-level failure (`{"ok":false}` reply), or `request` remote envelope with `kind=error`.
-- Exit code `3`: `request` timeout (`{"ok":false,"error":"timeout"}`).
+- Exit code `3`: any send-kind timeout (`request` or `notify`, reported as `{"ok":false,"error":"timeout"}`).
 
 ## 7. File Layout
 

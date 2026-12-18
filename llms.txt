@@ -23,7 +23,6 @@ Primary areas:
 - ./axon/src/request_broker/ — single handler lease and exactly-once request completion
 - ./axon/src/ — remaining Rust implementation (daemon, CLI, IPC, identity, discovery)
 - ./rubrics/ — Evaluation rubrics (quality, documentation, alignment, agent-readability)
-- ./evaluations/ — Evaluation artifacts
 - ./docs/ — Operational docs, decision log, open questions
 
 Operating rules:

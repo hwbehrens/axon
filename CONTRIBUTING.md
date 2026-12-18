@@ -23,7 +23,7 @@ The spec is authoritative. If the implementation disagrees with the spec, the sp
 Three end-to-end traces explain how the core owners (`PeerDirectory`, `ConnectionManager`, `RequestBroker`) coordinate under concurrency:
 
 ### 1. Enroll or revoke a peer
-- **Owners:** `PeerDirectory` (`axon/src/peer_directory/`) owns trust state and atomic `peers.json` persistence; `ConnectionManager` (`axon/src/transport/quic_transport_revoke.rs`) owns paired revocation teardown.
+- **Owners:** `PeerDirectory` (`axon/src/peer_directory/mod.rs`) owns trust state and atomic `peers.json` persistence; `ConnectionManager` (`axon/src/transport/quic_transport.rs`) owns paired revocation teardown.
 - **Key handoff:** `event_loop.rs` routes `add_peer`/`remove_peer` onto one bounded FIFO worker (`daemon/commands/enrollment.rs`) while deferring pipelined commands from that same client so unrelated clients never stall on disk I/O. `PeerDirectory::commit_persistent` holds `save_lock` across snapshot -> lock-free `PeerStore::save` -> delta apply -> in-place `PinningSnapshotHandle::replace` inside a detached worker (cancellation-shielded). Revocation runs exclusively through `ConnectionManager::revoke_peer` on a tracked detached task: commit trust removal first, then `close_peer` (advance per-peer enrollment epoch -> cancel dial token -> close slot). Shutdown drains the FIFO worker before releasing `daemon.pid`.
 - **Regression tests:** `peer_directory/interleaving_tests.rs`, `transport/quic_transport_tests/send_semantics.rs::cancelled_revoke_still_tears_down_transport`, `daemon/persistence_scheduling_tests.rs`.
 
@@ -33,7 +33,7 @@ Three end-to-end traces explain how the core owners (`PeerDirectory`, `Connectio
 - **Regression tests:** `transport/quic_transport_tests/{send_semantics.rs,dial_bounds.rs}`, `request_broker/replay_tests.rs`, `tests/daemon_e2e/timeouts.rs`.
 
 ### 3. Serve and discover capabilities
-- **Owners:** `RequestBroker` (`axon/src/request_broker/describe.rs`) owns the local published manifest alongside the handler lease; `ManifestCache` (`axon/src/manifest/cache.rs`) caches remote claims keyed by `(AgentId, ConnectionId)`.
+- **Owners:** `RequestBroker` (`axon/src/request_broker/mod.rs`) owns the local published manifest alongside the handler lease; `ManifestCache` (`axon/src/manifest/cache.rs`) caches remote claims keyed by `(AgentId, ConnectionId)`.
 - **Key handoff:** `serve` atomically acquires/refreshes the handler lease and manifest; disconnect clears both immediately. Inbound `describe` is answered directly by the broker before the tombstone cache without waking the handler. `who_can` acquires a `who_can_budget` permit, serializes pulls under `who_can_gate`, sends `describe` via `ConnectionManager::send_to_with_instance`, and inserts/reads `ManifestCache` only when the responding `ConnectionId` matches the peer's currently installed slot (fresh on every installation, including cross-dial replacement). `peers` reads the same `(AgentId, ConnectionId)` entry so reconnects across an unobserved gap never surface stale services.
 - **Regression tests:** `manifest/cache_tests.rs`, `daemon/commands/capabilities_tests.rs`, `tests/daemon_e2e/capabilities.rs::reconnected_peer_does_not_expose_stale_capabilities_across_unobserved_gap`.
 
@@ -54,10 +54,10 @@ Run all four before submitting. All must pass:
 
 ```sh
 cd axon
-cargo fmt                           # format
-cargo clippy -- -D warnings         # lint — must be warning-free
-cargo test --test cli_contract      # CLI contract gates
-cargo test                          # full suite
+cargo fmt                                            # format
+cargo clippy --all-targets --all-features -- -D warnings  # lint — warning-free across all targets & features
+cargo test --test cli_contract                       # CLI contract gates
+cargo test                                           # full suite
 ```
 
 Canonical shortcut:

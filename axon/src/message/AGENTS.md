@@ -22,5 +22,5 @@ Spec compliance first — envelope schema must match `spec/WIRE_FORMAT.md` §6.
 ## Test targets
 
 - Unit: `envelope_tests.rs`, `envelope_from_to_tests.rs` (lenient `from`/`to` decode and round-trip tests)
-- Constraint: keep each test file under the 500-line limit; split additional cases into a sibling `_tests.rs` module wired from `envelope.rs`.
+- Constraint: organize tests cleanly by topic (e.g. sibling `_tests.rs` modules wired from `envelope.rs`) and stay under the 1,000-line CI monolith guardrail.
 - Spec compliance: `axon/tests/spec_compliance.rs`

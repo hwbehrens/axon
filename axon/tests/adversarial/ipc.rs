@@ -222,37 +222,34 @@ async fn ipc_client_disconnect_under_load() {
             "all 10 clients should be connected"
         );
 
-        // Abruptly disconnect 5 clients while surviving ones send commands.
-        let send_task = {
-            let socket_path = socket_path.clone();
-            tokio::spawn(async move {
-                // Give disconnect a moment.
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        // Abruptly disconnect 5 clients concurrently while surviving clients
+        // issue commands and await replies.
+        let mut send_handles = Vec::new();
+        for mut stream in surviving_streams {
+            send_handles.push(tokio::spawn(async move {
+                stream.write_all(b"{\"cmd\":\"status\"}\n").await.unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut line).await.unwrap();
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(v["ok"], true, "surviving client must receive reply");
+                stream
+            }));
+        }
 
-                // Use the surviving streams (we pass them via a channel trick).
-                // Actually, we need to send on the surviving streams. Let's
-                // do it inline after dropping.
-                socket_path // return for type
-            })
-        };
-
-        // Drop the 5 disconnect clients abruptly.
+        // Drop the 5 disconnect clients abruptly mid-flight.
         drop(disconnect_streams);
-        send_task.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
-        // Surviving clients should still work.
-        for stream in &mut surviving_streams {
-            stream.write_all(b"{\"cmd\":\"status\"}\n").await.unwrap();
+        let mut surviving_streams = Vec::new();
+        for handle in send_handles {
+            surviving_streams.push(handle.await.unwrap());
         }
 
-        for stream in &mut surviving_streams {
-            let mut line = String::new();
-            let mut reader = BufReader::new(stream);
-            reader.read_line(&mut line).await.unwrap();
-            let v: Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(v["ok"], true, "surviving client must receive reply");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.client_count().await > 5 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(server.client_count().await, 5);
 
         // Broadcast should reach surviving clients.
         let envelope = Envelope::new(
@@ -273,7 +270,7 @@ async fn ipc_client_disconnect_under_load() {
             );
         }
 
-        drop(server);
+        server.shutdown().await.unwrap();
         handler.abort();
     })
     .await;
