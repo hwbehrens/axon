@@ -69,18 +69,11 @@ async fn send(
     envelope
         .validate()
         .map_err(|err| CommandFailure::new(IpcErrorCode::InvalidCommand, err.to_string()))?;
-    // Enforce the QUIC wire size limit locally before touching transport so an
-    // oversized payload (e.g. expanded JSON floats) fails with
-    // `message_too_large` without dialing or tearing down a healthy slot.
-    envelope
-        .wire_encode()
-        .map_err(|err| CommandFailure::new(IpcErrorCode::MessageTooLarge, err.to_string()))?;
     let msg_id = envelope.id;
 
-    // No outer `tokio::time::timeout` here: dropping the send future on a
-    // deadline would skip `send_to`'s retirement of the exact failed
-    // connection. The budget is enforced inside the transport so every
-    // failure returns normally through the retirement path.
+    // `send_to` encodes the wire frame once BEFORE touching any connection
+    // slot (so oversized payloads return `message_too_large` without dialing
+    // or retiring a healthy QUIC slot) and owns the whole-exchange deadline.
     match ctx.transport.send_to(&to, envelope, timeout).await {
         Ok(response) => {
             ctx.counters.sent.fetch_add(1, Ordering::Relaxed);
@@ -98,6 +91,9 @@ async fn send(
 /// kind, and post-write ambiguity surfaces explicitly so callers know a retry
 /// could duplicate delivery.
 fn send_failure(kind: IpcSendKind, err: SendError) -> CommandFailure {
+    if err.message_too_large {
+        return CommandFailure::new(IpcErrorCode::MessageTooLarge, err.inner.to_string());
+    }
     if err.timed_out {
         let message = if err.ambiguous {
             match kind {

@@ -418,6 +418,23 @@ fn locator_parse_rejects_port_zero_for_ip_literals_and_hostnames() {
     }
     assert!(PeerLocator::parse("127.0.0.1:7100").is_ok());
     assert!(PeerLocator::parse("[::1]:7100").is_ok());
+
+    let overlong_host = format!("{}:7100", "a".repeat(254));
+    for malformed in [
+        "::1",
+        "2001:db8::42",
+        "[bad]:7100",
+        "http://example.com:7100",
+        "user@host:7100",
+        "host\x1b[31m:7100",
+        "host\0name:7100",
+        overlong_host.as_str(),
+    ] {
+        assert!(
+            PeerLocator::parse(malformed).is_err(),
+            "malformed host locator must be rejected: {malformed:?}"
+        );
+    }
 }
 
 #[tokio::test]

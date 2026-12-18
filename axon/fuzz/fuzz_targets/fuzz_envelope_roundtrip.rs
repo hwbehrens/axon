@@ -7,10 +7,10 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use axon::message::{Envelope, decode, encode};
+use axon::message::{decode, encode};
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(envelope) = serde_json::from_slice::<Envelope>(data) else {
+    let Ok(envelope) = decode(data) else {
         return;
     };
 

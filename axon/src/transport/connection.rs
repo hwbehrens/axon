@@ -65,6 +65,9 @@ pub struct SendError {
     pub inner: anyhow::Error,
     pub ambiguous: bool,
     pub timed_out: bool,
+    /// True when the local envelope could not be wire-encoded within
+    /// `MAX_MESSAGE_SIZE` before any connection slot was touched.
+    pub message_too_large: bool,
 }
 
 impl SendError {
@@ -73,6 +76,16 @@ impl SendError {
             inner,
             ambiguous: false,
             timed_out: false,
+            message_too_large: false,
+        }
+    }
+
+    pub(crate) fn message_too_large(inner: anyhow::Error) -> Self {
+        Self {
+            inner,
+            ambiguous: false,
+            timed_out: false,
+            message_too_large: true,
         }
     }
 
@@ -81,6 +94,7 @@ impl SendError {
             inner,
             ambiguous: true,
             timed_out: false,
+            message_too_large: false,
         }
     }
 
@@ -91,6 +105,7 @@ impl SendError {
             inner,
             ambiguous: false,
             timed_out: true,
+            message_too_large: false,
         }
     }
 
@@ -100,6 +115,7 @@ impl SendError {
             inner,
             ambiguous: true,
             timed_out: true,
+            message_too_large: false,
         }
     }
 }

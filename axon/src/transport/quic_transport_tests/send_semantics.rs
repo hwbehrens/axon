@@ -25,11 +25,13 @@ fn retry_permitted_allows_only_at_most_once_safe_combinations() {
         inner: anyhow::anyhow!("dial failed"),
         ambiguous: false,
         timed_out: false,
+        message_too_large: false,
     };
     let ambiguous = crate::transport::connection::SendError {
         inner: anyhow::anyhow!("stream died mid-exchange"),
         ambiguous: true,
         timed_out: false,
+        message_too_large: false,
     };
 
     // Requests keep DEC-016's single transport-level retry: reply
@@ -58,11 +60,13 @@ fn retry_permitted_allows_only_at_most_once_safe_combinations() {
         inner: anyhow::anyhow!("send budget exhausted before response read"),
         ambiguous: true,
         timed_out: true,
+        message_too_large: false,
     };
     let pre_send_timeout = crate::transport::connection::SendError {
         inner: anyhow::anyhow!("send budget exhausted before bidi stream open"),
         ambiguous: false,
         timed_out: true,
+        message_too_large: false,
     };
 
     // Deliberate request-retry behavior: DEC-016's single transport-level

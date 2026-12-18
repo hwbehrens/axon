@@ -110,7 +110,12 @@ impl PeerLocator {
         let (host, port) = input
             .rsplit_once(':')
             .ok_or_else(|| anyhow::anyhow!("peer locator must be host:port or ip:port"))?;
-        if host.is_empty() || host.chars().any(char::is_whitespace) {
+        if host.is_empty()
+            || host.len() > 253
+            || host.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, ':' | '[' | ']' | '/' | '@')
+            })
+        {
             bail!("peer locator host is invalid");
         }
         let port = port

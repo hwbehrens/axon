@@ -358,7 +358,7 @@ impl ConnectionManager {
         // wire-size or serialization error must fail immediately without
         // tearing down a healthy QUIC slot or triggering a pointless redial.
         let wire_bytes = envelope.wire_encode().map_err(|err| {
-            SendError::pre_send(err.context("failed to serialize envelope for wire"))
+            SendError::message_too_large(err.context("failed to serialize envelope for wire"))
         })?;
         // Whole-exchange deadline enforced inside this call (never an outer
         // timeout that drops the future and skips retiring the failed slot).

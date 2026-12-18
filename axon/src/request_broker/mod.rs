@@ -160,6 +160,28 @@ impl BrokerState {
         serialized_bytes: usize,
     ) -> Option<bool> {
         let pending = self.pending.remove(key)?;
+        if pending.response.is_closed() {
+            // The originating QUIC stream task is already gone: do NOT cache
+            // the handler's reply (which we are about to reject with
+            // `RequestNotFound`), or a transport retry would deliver a payload
+            // the handler was told failed. Tombstone an explicit retryable
+            // error instead.
+            let closed_err = Envelope::response_to(
+                &pending.request,
+                response
+                    .from
+                    .clone()
+                    .expect("broker reply always sets local from"),
+                MessageKind::Error,
+                json!({
+                    "code": "unhandled",
+                    "message": "request stream closed before reply could be delivered",
+                    "retryable": true,
+                }),
+            );
+            self.completed.remember(key.clone(), closed_err);
+            return Some(false);
+        }
         self.completed
             .remember_with_size(key.clone(), response.clone(), serialized_bytes);
         Some(pending.response.send(response).is_ok())
@@ -364,7 +386,7 @@ impl RequestBroker {
         if state.handler != Some(client_id) {
             return Err(BrokerError::NotHandler);
         }
-        if !payload.is_object() {
+        if !kind.is_response() || !payload.is_object() {
             return Err(BrokerError::InvalidPayload);
         }
         let key = match peer {
@@ -531,20 +553,15 @@ impl RequestBroker {
     }
 }
 
-/// Return the serialized `Envelope` byte length when `response` fits both the
-/// QUIC wire frame (`MAX_MESSAGE_SIZE`) and the requester daemon's worst-case
-/// `DaemonReply::SendOk` IPC line, or `None` if it exceeds either bound.
+/// Return the serialized `Envelope` byte length when `response` fits the
+/// requester daemon's worst-case `DaemonReply::SendOk` IPC line (which is
+/// strictly tighter than the 65,536-byte QUIC wire frame), or `None` if it
+/// exceeds the bound.
 fn admitted_reply_size(response: &Envelope) -> Option<usize> {
     let serialized = serde_json::to_vec(response).ok()?;
     let env_len = serialized.len();
     if env_len + SEND_OK_WORST_CASE_OVERHEAD > MAX_IPC_LINE_LENGTH {
         return None;
-    }
-    if env_len > MAX_MESSAGE_SIZE as usize {
-        let wire_len = response.wire_encode().ok()?.len();
-        if wire_len > MAX_MESSAGE_SIZE as usize {
-            return None;
-        }
     }
     Some(env_len)
 }

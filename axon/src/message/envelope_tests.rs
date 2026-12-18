@@ -449,4 +449,10 @@ fn pretty_printed_wire_payload_is_compacted_on_decode() {
         env.payload.get()
     );
     assert_eq!(env.payload_value().unwrap()["nested"]["ok"], json!(true));
+    let wire = encode(&env).expect("encode compacted envelope");
+    let roundtripped = decode(&wire).expect("re-decode compacted envelope");
+    assert_eq!(
+        env, roundtripped,
+        "canonical decode->encode->decode must round-trip identically"
+    );
 }

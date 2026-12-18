@@ -111,14 +111,25 @@ fn transport_failure(ambiguous: bool, timed_out: bool) -> crate::transport::Send
             inner: anyhow::anyhow!("write failed"),
             ambiguous: true,
             timed_out: false,
+            message_too_large: false,
         },
         (false, true) => SendError::pre_send_timeout(anyhow::anyhow!("dial budget exhausted")),
         (true, true) => SendError {
             inner: anyhow::anyhow!("write budget exhausted"),
             ambiguous: true,
             timed_out: true,
+            message_too_large: false,
         },
     }
+}
+
+#[test]
+fn wire_size_failure_maps_to_message_too_large() {
+    let failure = send_failure(
+        IpcSendKind::Message,
+        crate::transport::SendError::message_too_large(anyhow::anyhow!("exceeds 65536")),
+    );
+    assert_eq!(failure.code, IpcErrorCode::MessageTooLarge);
 }
 
 #[test]
@@ -192,6 +203,7 @@ fn post_connect_stream_open_timeout_does_not_claim_the_peer_was_unreached() {
                 inner: anyhow::anyhow!("send budget exhausted before bidi stream open"),
                 ambiguous: false,
                 timed_out: true,
+                message_too_large: false,
             },
         );
         assert_eq!(failure.code, IpcErrorCode::Timeout);
@@ -212,6 +224,7 @@ fn post_write_timeout_wording_is_kind_aware() {
         inner: anyhow::anyhow!("send budget exhausted before response read"),
         ambiguous: true,
         timed_out: true,
+        message_too_large: false,
     };
 
     let request = send_failure(IpcSendKind::Request, response_read());
