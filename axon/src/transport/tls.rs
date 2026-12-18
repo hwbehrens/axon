@@ -49,15 +49,17 @@ pub(crate) fn build_endpoint(
     let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
 
     let (pair_request_tx, _) = broadcast::channel(512);
-    let pair_request_seen = Arc::new(Mutex::new(PairRequestLimiter::default()));
+    let verifier_state = PeerVerifierState {
+        expected_pubkeys,
+        pair_request_tx: pair_request_tx.clone(),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+    };
 
     let subject_dn = extract_subject_dn_from_cert_der(&cert.cert_der)
         .context("failed to extract certificate subject for mTLS")?;
     let mtls_verifier = PeerClientCertVerifier {
-        expected_pubkeys: expected_pubkeys.clone(),
+        state: verifier_state.clone(),
         roots: vec![subject_dn],
-        pair_request_tx: pair_request_tx.clone(),
-        pair_request_seen: pair_request_seen.clone(),
     };
 
     // Construct each PrivatePkcs8KeyDer right when consumed by rustls so
@@ -82,14 +84,7 @@ pub(crate) fn build_endpoint(
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
-    let client_config = build_client_config(
-        cert_chain,
-        cert,
-        expected_pubkeys,
-        pair_request_tx.clone(),
-        pair_request_seen,
-        transport_config,
-    )?;
+    let client_config = build_client_config(cert_chain, cert, verifier_state, transport_config)?;
     endpoint.set_default_client_config(client_config);
 
     let (inbound_tx, _) = broadcast::channel(512);
@@ -110,21 +105,16 @@ fn build_transport_config(
     Arc::new(config)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_client_config(
     cert_chain: Vec<CertificateDer<'static>>,
     cert: &QuicCertificate,
-    expected_pubkeys: PinningSnapshotHandle,
-    pair_request_tx: broadcast::Sender<PairRequest>,
-    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
+    verifier_state: PeerVerifierState,
     transport_config: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig> {
     let mut rustls_client = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
-            expected_pubkeys,
-            pair_request_tx,
-            pair_request_seen,
+            state: verifier_state,
         }))
         .with_client_auth_cert(
             cert_chain,
@@ -145,19 +135,59 @@ fn build_client_config(
 // TLS verifiers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct PeerCertVerifier {
+#[derive(Debug, Clone)]
+struct PeerVerifierState {
     expected_pubkeys: PinningSnapshotHandle,
     pair_request_tx: broadcast::Sender<PairRequest>,
     pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
 }
 
+impl PeerVerifierState {
+    fn check_enrolled_pin(
+        &self,
+        role: &str,
+        agent_id: &str,
+        cert_pubkey_b64: &str,
+    ) -> std::result::Result<(), rustls::Error> {
+        // Release the pinning snapshot read lock immediately after lookup so
+        // rate-limiting and broadcast never block enrollment/revocation writes.
+        let expected_pubkey = {
+            let expected = self.expected_pubkeys.read().map_err(|_| {
+                rustls::Error::General("expected peer table lock poisoned".to_string())
+            })?;
+            expected.get(agent_id).cloned()
+        };
+        if let Some(expected_pubkey_b64) = expected_pubkey {
+            if cert_pubkey_b64 != expected_pubkey_b64 {
+                return Err(rustls::Error::General(format!(
+                    "{role} cert public key mismatch against enrolled pin"
+                )));
+            }
+            Ok(())
+        } else {
+            maybe_emit_pair_request(
+                &self.pair_request_tx,
+                &self.pair_request_seen,
+                agent_id,
+                cert_pubkey_b64,
+            );
+            Err(rustls::Error::General(format!(
+                "rejecting unknown {role} peer {agent_id}: no enrolled public key. \
+                 Inspect candidates and run `axon connect <agent_id-or-token>` before retrying."
+            )))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PeerCertVerifier {
+    state: PeerVerifierState,
+}
+
 #[derive(Debug)]
 struct PeerClientCertVerifier {
-    expected_pubkeys: PinningSnapshotHandle,
+    state: PeerVerifierState,
     roots: Vec<DistinguishedName>,
-    pair_request_tx: broadcast::Sender<PairRequest>,
-    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
 }
 
 const PAIR_REQUEST_LOG_WINDOW: Duration = Duration::from_secs(30);
@@ -276,32 +306,8 @@ impl ServerCertVerifier for PeerCertVerifier {
             ));
         }
 
-        // Release the pinning snapshot read lock immediately after lookup so
-        // rate-limiting and broadcast never block enrollment/revocation writes.
-        let expected_pubkey = {
-            let expected = self.expected_pubkeys.read().map_err(|_| {
-                rustls::Error::General("expected peer table lock poisoned".to_string())
-            })?;
-            expected.get(&expected_agent_id).cloned()
-        };
-        if let Some(expected_pubkey_b64) = expected_pubkey {
-            if cert_key_b64 != expected_pubkey_b64 {
-                return Err(rustls::Error::General(
-                    "server cert public key mismatch against enrolled pin".to_string(),
-                ));
-            }
-        } else {
-            maybe_emit_pair_request(
-                &self.pair_request_tx,
-                &self.pair_request_seen,
-                &expected_agent_id,
-                &cert_key_b64,
-            );
-            return Err(rustls::Error::General(format!(
-                "rejecting unknown server peer {expected_agent_id}: no enrolled public key. \
-                 Inspect candidates and run `axon connect <agent_id-or-token>` before retrying."
-            )));
-        }
+        self.state
+            .check_enrolled_pin("server", &expected_agent_id, &cert_key_b64)?;
 
         Ok(ServerCertVerified::assertion())
     }
@@ -351,31 +357,8 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         let cert_pubkey_b64 = STANDARD.encode(cert_key);
         let agent_id = derive_agent_id_from_pubkey_bytes(&cert_key);
 
-        // Release the pinning snapshot read lock before emitting hints.
-        let expected_pubkey = {
-            let expected = self.expected_pubkeys.read().map_err(|_| {
-                rustls::Error::General("expected peer table lock poisoned".to_string())
-            })?;
-            expected.get(&agent_id).cloned()
-        };
-        if let Some(expected_pubkey_b64) = expected_pubkey {
-            if cert_pubkey_b64 != expected_pubkey_b64 {
-                return Err(rustls::Error::General(
-                    "client cert public key does not match enrolled pin".to_string(),
-                ));
-            }
-        } else {
-            maybe_emit_pair_request(
-                &self.pair_request_tx,
-                &self.pair_request_seen,
-                &agent_id,
-                &cert_pubkey_b64,
-            );
-            return Err(rustls::Error::General(format!(
-                "rejecting unknown client peer {agent_id}: no enrolled public key. \
-                 Inspect candidates and run `axon connect <agent_id-or-token>` before retrying."
-            )));
-        }
+        self.state
+            .check_enrolled_pin("client", &agent_id, &cert_pubkey_b64)?;
 
         Ok(ClientCertVerified::assertion())
     }

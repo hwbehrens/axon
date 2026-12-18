@@ -311,29 +311,20 @@ fn overwrite_authenticated_identity(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct ConnectionContext {
-    local_agent_id: AgentId,
-    inbound_tx: broadcast::Sender<Arc<Envelope>>,
-    response_handler: Option<ResponseHandlerFn>,
-    inbound_read_timeout: Duration,
+pub(crate) struct ConnectionContext {
+    pub(crate) local_agent_id: AgentId,
+    pub(crate) inbound_tx: broadcast::Sender<Arc<Envelope>>,
+    pub(crate) response_handler: Option<ResponseHandlerFn>,
+    pub(crate) inbound_read_timeout: Duration,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_connection(
     connection: quinn::Connection,
     peer_id: AgentId,
-    local_agent_id: AgentId,
-    inbound_tx: broadcast::Sender<Arc<Envelope>>,
     cancel: CancellationToken,
-    response_handler: Option<ResponseHandlerFn>,
-    inbound_read_timeout: Duration,
+    ctx: ConnectionContext,
 ) {
-    let ctx = Arc::new(ConnectionContext {
-        local_agent_id,
-        inbound_tx,
-        response_handler,
-        inbound_read_timeout,
-    });
+    let ctx = Arc::new(ctx);
     let mut streams = JoinSet::new();
 
     loop {

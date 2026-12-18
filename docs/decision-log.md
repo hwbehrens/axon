@@ -8,6 +8,7 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 
 | ID | Date | Subsystem | Title |
 |---|---|---|---|
+| DEC-036 | 2026-12-18 | peer_directory, ipc, request_broker, daemon, transport, identity, deps | Make invariants structural and unify crypto/X.509/logging on `ring`, `rustls-webpki`, and `Targets` (163 → 124 crates, 4.47 MiB binary, 4.77 MiB idle RSS) |
 | DEC-035 | 2026-12-18 | repo, docs, ci | Right-size agent plumbing and ceremony: retire rubrics/prompts/plans/agent-index/llms.txt/nested AGENTS and score/line-count CI gates; keep invariants in Rust module docs |
 | DEC-034 | 2026-12-18 | fuzz, transport, discovery, request_broker, peer_directory, daemon, identity, config, doctor, deps | Re-audit & RustSec closure: canonical fuzz roundtrip, single-encode sends, budget-first mDNS eviction, fail-closed pairing limiter, TaskTracker shutdown lock retention, local-file hardening parity, and Dec 2026 RustSec advisory clearance |
 | DEC-033 | 2026-12-18 | transport, message, ipc, request_broker, identity, peer_directory, discovery, daemon, cli | Parallel-audit hardening: pre-auth handshake timeout & bounded pairing limiter, Ed25519 SPKI OID check, wire payload compaction, pre-slot wire encoding, live-receiver broker timeout linearization, complete zeroize, and Tokio fs/process removal |
@@ -47,6 +48,12 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 ---
 
 ## Entries
+
+### DEC-036: Make invariants structural and unify crypto/X.509/logging dependencies
+
+Date: 2026-12-18 | Subsystem: peer_directory, ipc, request_broker, daemon, transport, identity, deps
+
+Follow-up structural and dependency pass replacing prose-enforced invariants with type-level guarantees and consolidating redundant crates onto dependencies already in the graph: **(1) Structural invariants:** `DirectoryState` stores live observations in one `observations` map (deleting `observation_index` and `CandidatePeer` so ghost observations and empty candidates are unrepresentable) and owns `PeerStore` inside its transaction mutex (`Arc<SaveMutex<PeerStore>>`); IPC outbound channels carry a private-field `EncodedLine` newtype constructible only via `encode_reply_line`/`error_reply_line` and `IpcCommand` enforces `MAX_REQ_ID_BYTES` during deserialization; `IpcServer::bind` inspects `symlink_metadata` directly to reject dangling symlinks; `RequestBroker` couples handler ID and optional manifest inside `Option<HandlerLease>`; `PeerEditWorker::drain(self, timeout)` enforces shutdown ordering; `discovery/mod.rs` asserts `MDNS_REFRESH_INTERVAL < OBSERVATION_STALE_TIMEOUT` at compile time; `daemon/lockfile.rs` uses stdlib `File::try_lock()` (removing `unsafe { libc::flock }`); `EventLoopChannels.discovery_rx` is `Option` so `--disable-mdns` skips channel allocation and spurious close warnings; `PeerVerifierState` and `ConnectionContext` eliminate the last two `#[allow(clippy::too_many_arguments)]` suppressions. **(2) Dependency & footprint consolidation:** replaced `x509-parser` (31 crates) with `rustls-webpki` (`EndEntityCert` + strict 12-byte RFC 8410 Ed25519 SPKI prefix + `DistinguishedName::in_sequence`), replaced `ed25519-dalek` (18 crates + precomputed tables), `sha2`, and direct `getrandom` with `ring` (already linked for QUIC/TLS, unifying all crypto onto one audited crate), replaced `tracing-subscriber`'s regex-backed `env-filter` with `filter::Targets`, dropped unused `serde-saphyr` default `comments` feature, and set `[profile.release]` `opt-level = "s"` + `lto = true`. Result: 163 → 124 runtime crates, 0 RustSec advisories on both lockfiles, 4.47 MiB release binary (−59.5% vs `main`), and 4.77 MiB idle RSS with `--disable-mdns` (below `spec/SPEC.md` §12's `<5MB` target; 5.70 MiB with mDNS enabled).
 
 ### DEC-035: Right-size agent plumbing and ceremony (supersedes DEC-010 and DEC-011)
 

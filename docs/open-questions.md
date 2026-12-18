@@ -15,8 +15,8 @@ Unresolved protocol or product ambiguities that should not be silently guessed. 
 ### Q-013: Spec `<5MB RSS` target vs measured release daemon memory footprint
 
 - Date opened: 2026-12-18
-- Context: `spec/SPEC.md` §12 success criterion 5 states "Daemon uses <5MB RSS memory." Reproducible local release measurements via `axon/scripts/measure_baseline.sh` (`make baseline`, macOS arm64, `rustc 1.100.1`, 0 peers, idle after 2s) measure 5.88 MiB RSS with `--disable-mdns` and 7.03 MiB RSS with mDNS enabled (~0.0% idle CPU; 6.94 MiB release binary), down from ~10 MB before the `ring`-only TLS cleanup (`DEC-029`) and Tokio runtime sizing + driver trimming + release profile tuning (`DEC-032`/`DEC-033`), leaving <1 MiB above 5 MB with `--disable-mdns`.
-- Resolution path: Either update `spec/SPEC.md` §12 to reflect a realistic RSS target for a Rust + tokio + quinn + ring + mdns-sd daemon (with explicit OS/mode/peer-count measurement conditions matching `make baseline`), or fund a deeper memory-reduction pass if sub-5 MB RSS is a hard product requirement. Until resolved, `README.md` reports the reproducible measured baseline without altering `spec/SPEC.md` §12.
+- Context: `spec/SPEC.md` §12 success criterion 5 states "Daemon uses <5MB RSS memory." Reproducible local release measurements via `axon/scripts/measure_baseline.sh` (`make baseline`, macOS arm64, `rustc 1.100.1`, 0 peers, idle after 2s) now measure **4.77 MiB RSS with `--disable-mdns`** (meeting `<5MB`) and **5.70 MiB RSS with mDNS enabled** (~0.0% idle CPU; 4.47 MiB release binary), down from ~10 MB originally after `ring`-only crypto/X.509 unification (`DEC-029`/`DEC-036`), Tokio runtime sizing & feature trimming (`DEC-032`/`DEC-033`), and release size-LTO tuning (`DEC-036`).
+- Resolution path: Either clarify `spec/SPEC.md` §12 to specify measurement conditions (`--disable-mdns` vs mDNS-enabled, OS, peer count matching `make baseline`), or fund an mDNS-backend replacement if sub-5 MB RSS is required with mDNS active as well. Until resolved, `README.md` reports the reproducible measured baseline without altering `spec/SPEC.md` §12.
 - Owner: product, daemon, transport
 - Status: open
 

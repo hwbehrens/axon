@@ -55,6 +55,7 @@ name = "ipc_bench"
 harness = false
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
 strip = "symbols"

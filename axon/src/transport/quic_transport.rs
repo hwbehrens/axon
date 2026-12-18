@@ -28,8 +28,8 @@ use crate::transport::{DialPeer, PairRequest};
 
 use super::DIAL_TIMEOUT;
 use super::connection::{
-    SendError, derive_peer_id_from_connection, remaining_budget, retry_permitted, run_connection,
-    send_request, send_unidirectional,
+    ConnectionContext, SendError, derive_peer_id_from_connection, remaining_budget,
+    retry_permitted, run_connection, send_request, send_unidirectional,
 };
 use super::connection_registry::{Admission, ConnectionId, ConnectionRegistry, Direction};
 use super::dialer::{
@@ -681,11 +681,13 @@ impl ConnectionManager {
             run_connection(
                 slot.connection,
                 slot.peer.clone(),
-                manager.local_agent_id.clone(),
-                manager.inbound_tx.clone(),
                 manager.cancel.clone(),
-                manager.response_handler.clone(),
-                manager.inbound_read_timeout,
+                ConnectionContext {
+                    local_agent_id: manager.local_agent_id.clone(),
+                    inbound_tx: manager.inbound_tx.clone(),
+                    response_handler: manager.response_handler.clone(),
+                    inbound_read_timeout: manager.inbound_read_timeout,
+                },
             )
             .await;
             drop(slot.permit);

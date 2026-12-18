@@ -8,7 +8,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use tempfile::tempdir;
@@ -50,8 +49,8 @@ fn hold_daemon_lock(path: &Path) -> File {
         .truncate(false)
         .open(path)
         .expect("out of scope: probe lock file");
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    assert_eq!(rc, 0, "test must be able to hold the daemon lock");
+    file.try_lock()
+        .expect("test must be able to hold the daemon lock");
     file
 }
 

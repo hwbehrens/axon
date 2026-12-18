@@ -21,7 +21,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hegel::{TestCase, generators as gs, stateful};
@@ -198,8 +197,8 @@ impl DoctorArtifactsMachine {
             .truncate(false)
             .open(self.pid_path())
             .expect("lock file");
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(rc, 0, "the state machine must be the only lock holder");
+        file.try_lock()
+            .expect("the state machine must be the only lock holder");
         self.held_lock = Some(file);
     }
 

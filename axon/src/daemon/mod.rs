@@ -252,18 +252,21 @@ fn spawn_background_tasks(
     identity: &Identity,
     bound_port: u16,
     cancel: CancellationToken,
-) -> (mpsc::Receiver<DiscoveryEvent>, JoinSet<Result<()>>) {
-    let (discovery_tx, discovery_rx) = mpsc::channel(256);
+) -> (Option<mpsc::Receiver<DiscoveryEvent>>, JoinSet<Result<()>>) {
     let mut tasks = JoinSet::new();
     tasks.spawn(wait_for_shutdown_signal(cancel.clone()));
-    if !opts.disable_mdns {
+    let discovery_rx = if opts.disable_mdns {
+        None
+    } else {
+        let (discovery_tx, discovery_rx) = mpsc::channel(256);
         let advertisement = MdnsAdvertisement {
             agent_id: local_agent_id.clone(),
             pubkey: identity.public_key_base64().to_string(),
             port: bound_port,
         };
         tasks.spawn(run_mdns_discovery(advertisement, discovery_tx, cancel));
-    }
+        Some(discovery_rx)
+    };
     (discovery_rx, tasks)
 }
 
