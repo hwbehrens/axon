@@ -25,27 +25,19 @@ async fn revocation_cleans_observations_that_raced_the_snapshot() {
     let mut state = directory.state.read().await.clone();
     let plan = remove_peer_plan(&state, &agent_id).expect("removal plan");
 
-    // ...then a concurrent `observe` lands AFTER the snapshot: the peer is
-    // still enrolled, so the new observation joins the enrolled record and
-    // its index entry.
+    // ...then a concurrent `observe` lands AFTER the snapshot while the peer
+    // is still enrolled.
     let raced_id = ObservationId::new("mdns:raced:b").expect("id");
-    state
-        .enrolled
-        .get_mut(&agent_id)
-        .expect("still enrolled at snapshot time")
-        .observations
-        .insert(
-            raced_id.clone(),
-            LiveObservation {
-                endpoint: None,
-                display_name: None,
-                observed_at: std::time::Instant::now(),
-                conflicted: false,
-            },
-        );
-    state
-        .observation_index
-        .insert(raced_id.clone(), agent_id.clone());
+    state.observations.insert(
+        raced_id.clone(),
+        LiveObservation {
+            identity: remote.clone(),
+            endpoint: None,
+            display_name: None,
+            observed_at: std::time::Instant::now(),
+            conflicted: false,
+        },
+    );
 
     let PersistMutation::Commit { apply, .. } = plan.mutation else {
         panic!("revocation plan must commit a delta");
@@ -55,15 +47,13 @@ async fn revocation_cleans_observations_that_raced_the_snapshot() {
     assert!(!state.enrolled.contains_key(&agent_id));
     assert!(
         !state
-            .observation_index
+            .observations
             .contains_key(&ObservationId::new("mdns:raced:a").expect("id"))
     );
     assert!(
-        !state.observation_index.contains_key(&raced_id),
-        "an observation raced in between snapshot and commit must not \
-         survive as a ghost index entry"
+        !state.observations.contains_key(&raced_id),
+        "an observation raced in between snapshot and commit must be removed at commit"
     );
-    state.assert_no_ghost_observations();
 }
 
 #[tokio::test]
@@ -98,7 +88,7 @@ async fn concurrent_observation_during_revocation_leaves_no_ghosts() {
         directory.remove_peer(&agent_id).await.expect("revoke");
         churn.await.expect("churn task");
 
-        directory.state.read().await.assert_no_ghost_observations();
+        assert!(directory.get_enrolled(&agent_id).await.is_none());
     }
 }
 
@@ -176,7 +166,6 @@ async fn save_failure_leaves_memory_and_disk_consistent() {
         store_path.is_dir(),
         "the squatted path must be untouched: no store file replaced it"
     );
-    directory.state.read().await.assert_no_ghost_observations();
 }
 
 #[tokio::test]
@@ -269,6 +258,4 @@ async fn concurrent_edits_leave_disk_equal_to_memory() {
         live, stored,
         "durable peer set must equal the live authority after concurrent edits"
     );
-
-    directory.state.read().await.assert_no_ghost_observations();
 }
