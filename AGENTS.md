@@ -160,7 +160,7 @@ Detailed requirements and recipes live in `CONTRIBUTING.md`. Key conventions:
 - **Property-based tests** use `proptest`. Commit `proptest-regressions/` when generated.
 - **Fuzz targets** live in `axon/fuzz/fuzz_targets/`. Add one for any new deserialization entrypoint.
 - **Mutation testing** via `cargo-mutants` validates test suite quality.
-- **File size limit**: all Rust source files (`.rs`) must stay under 500 lines. Split into submodules when approaching.
+- **File cohesion guardrail**: organize modules by natural responsibility rather than artificial line splits; CI enforces a 1,000-line monolith ceiling on `.rs` files.
 - **Module structure conventions**: all top-level modules are directory modules (`<name>/mod.rs`), binary-only code lives under `app/`, tests live inside their module directory. Full rules in `CONTRIBUTING.md` § "Module structure conventions".
 
 ## Nested AGENTS index

@@ -5,7 +5,7 @@
 //! MAX_CANDIDATE_PEERS` peers with unbounded locator strings, or every
 //! connected peer's manifest (up to `MAX_MANIFEST_BYTES` each). Without a
 //! bound, a legal state made those commands permanently unanswerable: the
-//! encoder refused the frame with `message_too_large` every time (I6).
+//! encoder refused the frame with `message_too_large` every time.
 //!
 //! These constructors bound the reply BY CONSTRUCTION — dropping the least
 //! valuable detail first and marking the omission explicitly with

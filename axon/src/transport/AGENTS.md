@@ -9,15 +9,12 @@ TLS security > protocol correctness > performance.
 ## File responsibilities
 
 - `tls.rs`: X.509 cert generation, TLS verifier, peer pinning enforcement.
-- `quic_transport.rs`: `ConnectionManager`, QUIC bind/connect/send, task ownership.
-- `quic_transport_accept.rs`: inbound accept path (child module of `quic_transport.rs`): non-blocking accept loop, bounded pre-authentication handshake tasks, gated admission, connection-task ownership.
-- `quic_transport_dial.rs`: outbound dial path (child module of `quic_transport.rs`): slot lookup, deadline-bounded + cancellation-aware resolution and dial-lock waits, configured-before-observed dial ordering with a per-endpoint fair-share budget, gated admission.
-- `quic_transport_epochs.rs`: per-peer enrollment epochs and the synchronous (pin-snapshot + epoch) admission gate (child module of `quic_transport.rs`).
-- `connection.rs`: Inbound/outbound stream lifecycle, message framing.
-- `connection_streams.rs`: inbound uni/bidi stream handlers (child module of `connection.rs`).
-- `connection_registry.rs`: generation-checked one-slot-per-peer connection ownership, cross-dial convergence (direction tie-break applies only inside the post-installation cross-dial window), and enrollment-epoch admission gating. The admission gate is a synchronous closure (pin snapshot + epoch); never reintroduce an await under the registry lock.
-- `reconnect.rs`: versioned reconnect attempts and bounded exponential backoff; cancelled attempts must be released via `abandoned`, never left `in_flight`.
-- `mod.rs`: Module exports, shared constants (`REQUEST_TIMEOUT`).
+- `quic_transport.rs`: `ConnectionManager` — QUIC bind, non-blocking accept loop with bounded pre-auth handshakes, deadline-bounded/cancellable outbound dialing, send/retry, reconnect maintenance, and caller-detached `revoke_peer`.
+- `epochs.rs`: standalone `EnrollmentEpochs` with O(1) copy-on-write `EpochSnapshot` captures and fail-closed synchronous admission gates.
+- `connection.rs`: established QUIC connection loop, stream framing, outbound send phases, and inbound uni/bidi stream handlers.
+- `connection_registry.rs`: generation-checked one-slot-per-peer connection ownership, monotonic `ConnectionId` allocation, cross-dial convergence, and gated admission.
+- `reconnect.rs`: versioned reconnect attempts and bounded exponential backoff; cancelled attempts are released via `abandoned`.
+- `mod.rs`: Module exports, shared constants (`REQUEST_TIMEOUT`, `DIAL_TIMEOUT`).
 
 ## Guardrails
 

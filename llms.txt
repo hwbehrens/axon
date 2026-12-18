@@ -34,7 +34,7 @@ Operating rules:
 - Discovery creates candidates only; explicit IPC enrollment is the sole transition into TLS trust
 - PeerDirectory owns logical peer state; ConnectionManager owns physical QUIC state
 - Verification: `cd axon && make verify` (fmt + lint + full test suite)
-- All Rust source files must stay under 500 lines
+- All Rust source files must stay under the 1,000-line CI monolith guardrail; split by responsibility, not artificial line counts
 - Unit tests live inside module directories (`tests.rs` for directory modules, `<name>_tests.rs` for leaf modules); integration/e2e tests live in axon/tests/
 
 Suggested agent loading order:

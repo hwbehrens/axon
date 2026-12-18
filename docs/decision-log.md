@@ -10,6 +10,7 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 
 | ID | Date | Subsystem | Title |
 |---|---|---|---|
+| DEC-032 | 2026-12-18 | repo, transport, peer_directory, request_broker, ipc, cli, identity | Pragmatic cohesion pass: 1,000-line monolith guardrail, O(1) CoW epochs, zero-copy wire encoding, sized Tokio runtimes, zeroized private keys, typed CLI replies |
 | DEC-031 | 2026-12-18 | manifest, cli, daemon, transport, request_broker, ci | Health-scorecard revision: connection-scoped capability cache, validated CLI IPC, unified daemon scheduling with FIFO peer-edit worker, tightened transport/broker APIs |
 | DEC-030 | 2026-10-22 | config, fuzz | Replace deprecated `serde_yaml` with pure-Rust `serde-saphyr` |
 | DEC-029 | 2026-10-22 | transport, identity | TLS stack is `ring`-only: no `aws-lc-rs`, no platform verifier |
@@ -45,6 +46,12 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 ---
 
 ## Entries
+
+### DEC-032: Pragmatic cohesion pass — 1,000-line monolith guardrail, O(1) CoW epochs, zero-copy wire encoding, sized Tokio runtimes, zeroized private keys, typed CLI replies
+
+Date: 2026-12-18 | Subsystem: repo, transport, peer_directory, request_broker, ipc, cli, identity
+
+The historical 500-line file cap forced artificial `#[path = "..."]` child-module fractures across single `impl` blocks (`ConnectionManager` split across 5 files, `connection.rs`/`connection_streams.rs`, `PeerDirectory`/`persistence.rs`, `IpcServer`/`request_event.rs`, `RequestBroker` split into 4 files). The CI guardrail is relaxed to 1,000 lines (catching genuine monoliths while letting cohesive core owners live in one file), and those fractures are re-unified alongside targeted performance, security, and type-safety upgrades: **(1) Runtime & memory:** `tokio` drops `features = ["full"]` (eliminating transitive `parking_lot`/`redox_syscall`), `main.rs` sizes the runtime per workload (`current_thread` for CLI subcommands, 2-worker `multi_thread` for `axon daemon`), and `[profile.release]` enables thin LTO + symbol stripping (reducing release binary 11.03 → 6.97 MiB and idle `--disable-mdns` RSS 6.59 → 5.95 MiB). **(2) Security:** `identity` wipes Ed25519 seeds and `QuicCertificate.key_der` with `zeroize` on drop and skips redundant `identity.pub` rewrites. **(3) Hot-path efficiency:** `transport/epochs.rs` encapsulates `EnrollmentEpochs` behind `StdRwLock<Arc<HashMap<AgentId, u64>>>` so inbound handshake snapshots are O(1) `Arc::clone` instead of O(N) map copies while preserving ABA safety; `Envelope::wire_encode` serializes via a borrowed `WireEnvelopeRef` without cloning payloads; `derive_peer_id_from_connection` returns `AgentId` directly without base64 round-trips or per-response X.509 re-parses. **(4) API & test hygiene:** `DaemonReply::PeersBounded` collapses into `DaemonReply::Peers { truncated, .. }`, deprecated `IpcServer::send_request_event` is removed, the CLI uses end-to-end typed `DaemonOutcome<T>` replies and formatters (eliminating dynamic `Value` scraping), and `axon/tests/common/mod.rs` unifies the duplicated daemon startup/port-retry/IPC test harness across `daemon_e2e` and `daemon_lifecycle`.
 
 ### DEC-031: Health-scorecard revision — connection-scoped capability cache, validated CLI IPC, unified daemon scheduling, tightened owner APIs
 

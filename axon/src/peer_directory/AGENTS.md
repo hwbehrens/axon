@@ -8,11 +8,11 @@ Identity and trust invariants > one authoritative owner > availability.
 
 ## File responsibilities
 
-- `mod.rs`: `PeerDirectory` transitions, bounded candidates/enrolled peers, derived views and pinning snapshots.
+- `mod.rs`: `PeerDirectory` transitions, serialized lock-free persistence transactions (snapshot → lock-free save → delta apply), bounded candidates/enrolled peers, derived views and pinning snapshots.
 - `state.rs`: internal peer/observation state and derived representations.
 - `types.rs`: validated identities, observations, locators, trust and conflict representations.
 - `store.rs`: versioned `peers.json` schema and atomic whole-file persistence.
-- `persistence.rs`: the transaction worker (snapshot → lock-free save → delta apply) shared by every persistent edit.
+- `pins.rs`: `PinningSnapshot` and `PinningSnapshotHandle` in-place publication oracle.
 
 ## Guardrails
 

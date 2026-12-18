@@ -48,21 +48,21 @@ jobs:
     timeout-minutes: 1
     steps:
       - uses: actions/checkout@v4
-      - name: Check .rs files are under 500 lines
+      - name: Check .rs files stay under the 1000-line monolith guardrail
         run: |
           failed=0
           while IFS= read -r file; do
             lines=$(wc -l < "$file")
-            if [ "$lines" -ge 500 ]; then
-              echo "❌ $file: $lines lines (limit 500)"
+            if [ "$lines" -ge 1000 ]; then
+              echo "❌ $file: $lines lines (limit 1000)"
               failed=1
             fi
           done < <(find axon -name '*.rs' -type f)
           if [ "$failed" -eq 1 ]; then
-            echo "::error::One or more .rs files exceed the 500-line limit."
+            echo "::error::One or more .rs files exceed the 1000-line monolith guardrail."
             exit 1
           fi
-          echo "✅ All .rs files are under 500 lines."
+          echo "✅ All .rs files are under 1000 lines."
 
   fmt:
     name: fmt

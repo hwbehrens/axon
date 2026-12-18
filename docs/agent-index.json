@@ -49,6 +49,7 @@
    "key_files": [
     "axon/src/transport/tls.rs",
     "axon/src/transport/quic_transport.rs",
+    "axon/src/transport/epochs.rs",
     "axon/src/transport/connection.rs",
     "axon/src/transport/connection_registry.rs",
     "axon/src/transport/reconnect.rs"
@@ -182,7 +183,7 @@
     "axon/src/peer_directory/state.rs",
     "axon/src/peer_directory/types.rs",
     "axon/src/peer_directory/store.rs",
-    "axon/src/peer_directory/persistence.rs"
+    "axon/src/peer_directory/pins.rs"
    ]
   },
   {
@@ -202,8 +203,7 @@
     "rubrics/QUALITY.md"
    ],
    "key_files": [
-    "axon/src/request_broker/mod.rs",
-    "axon/src/request_broker/completed_cache.rs"
+    "axon/src/request_broker/mod.rs"
    ]
   },
   {
@@ -229,7 +229,7 @@
     "axon/src/manifest/types.rs",
     "axon/src/manifest/cache.rs",
     "axon/src/daemon/commands/capabilities.rs",
-    "axon/src/request_broker/describe.rs"
+    "axon/src/request_broker/mod.rs"
    ]
   },
   {

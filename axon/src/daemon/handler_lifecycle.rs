@@ -29,7 +29,7 @@ pub(super) fn make_response_handler(ipc: IpcServer, broker: RequestBroker) -> Re
                     {
                         Ok(()) => {}
                         Err(RequestEventError::Disconnected | RequestEventError::QueueOverflow) => {
-                            // Release the gone/overflow-closed handler's lease (B1).
+                            // Release the gone or overflow-closed handler's lease.
                             broker.disconnect(delivery.client_id).await;
                         }
                         Err(err) => {
@@ -68,7 +68,7 @@ pub(super) fn make_response_handler(ipc: IpcServer, broker: RequestBroker) -> Re
     })
 }
 
-/// Release the handler lease if its client is already gone (B1).
+/// Release the handler lease if its client disconnected before `serve` ran.
 pub(super) async fn release_lease_if_client_gone(
     ipc: &IpcServer,
     broker: &RequestBroker,
@@ -80,8 +80,8 @@ pub(super) async fn release_lease_if_client_gone(
 }
 
 /// Reconcile broker state against the live IPC clients after a lagged
-/// broadcast delivery: lost disconnect notifications must not leave a gone
-/// handler pinning its lease or its pending requests (I16).
+/// broadcast delivery so lost disconnect notifications cannot pin a stale
+/// handler lease or pending requests.
 pub(super) async fn reconcile_after_lag(ipc: &IpcServer, broker: &RequestBroker) {
     let live: std::collections::HashSet<_> = ipc.connected_client_ids().await.into_iter().collect();
     broker.reconcile_clients(&live).await;

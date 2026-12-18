@@ -44,7 +44,7 @@ AXON is purpose-built for agents talking to agents. It's structured, authenticat
 Agent ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON Daemon ←→ [Unix Socket IPC] ←→ Agent
 ```
 
-Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 6.59 MiB RSS with `--disable-mdns`, 7.69 MiB RSS with mDNS enabled, 0.0% idle CPU; debug builds are larger — see `docs/open-questions.md` Q-012 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
+Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.95 MiB RSS with `--disable-mdns`, 7.09 MiB RSS with mDNS enabled, ~0.0% idle CPU, 6.97 MiB binary; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
 
 - **Identity** — Ed25519 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `ed25519.` plus the first 16 bytes of SHA-256(public key), lowercase hex-encoded. Self-signed X.509 cert for QUIC/TLS 1.3.
 - **Discovery** — Bonjour/mDNS finds LAN candidates; candidates remain untrusted until explicitly enrolled.
@@ -299,8 +299,8 @@ These are compile-time constants and cannot be changed via configuration.
 | `INBOUND_READ_TIMEOUT` | `10s` | `daemon/mod.rs` | Maximum time to wait for data on an inbound QUIC stream. |
 | `INBOUND_REQUEST_TIMEOUT` | `30s` | `daemon/mod.rs` | Maximum time an IPC request handler may take to reply. |
 | `MAX_PENDING_REQUESTS` | `1024` | `request_broker/mod.rs` | Maximum inbound requests awaiting the single IPC handler. |
-| `MAX_COMPLETED_CACHE_ENTRIES` | `256` | `request_broker/completed_cache.rs` | Maximum completed-request responses retained for replay of retried exchanges. |
-| `MAX_COMPLETED_CACHE_BYTES` | `4 MiB` | `request_broker/completed_cache.rs` | Aggregate byte budget for the completed-response replay cache. |
+| `MAX_COMPLETED_CACHE_ENTRIES` | `256` | `request_broker/mod.rs` | Maximum completed-request responses retained for replay of retried exchanges. |
+| `MAX_COMPLETED_CACHE_BYTES` | `4 MiB` | `request_broker/mod.rs` | Aggregate byte budget for the completed-response replay cache. |
 | `DIAL_TIMEOUT` | `10s` | `transport/mod.rs` | Maximum time for a single outbound QUIC dial including handshake. Also bounds how long a fresh preferred-direction candidate may replace a healthy connection-slot incumbent (the simultaneous cross-dial race window). |
 | `MAX_TRACKED_SERVICES` | `1024` | `discovery/mod.rs` | Maximum mDNS service instances tracked for stale-observation diffing; overflow evicts the oldest-inserted service and emits lost events. |
 | `MAX_REQUEST_TIMEOUT_SECS` | `3600` | `daemon/commands/send.rs` | Upper bound for caller-supplied `timeout_secs`; larger values are rejected with `invalid_command` instead of overflowing deadline arithmetic. |

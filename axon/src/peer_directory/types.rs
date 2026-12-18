@@ -13,8 +13,7 @@ use crate::message::AgentId;
 /// Callers (notably the IPC command handler) must distinguish "the peer is
 /// unknown" — a user-facing `peer_not_found`/`peer_not_observed` — from
 /// capacity and persistence failures, which are `internal_error` per
-/// spec/IPC.md §5. Mapping every directory error onto the not-found classes
-/// (the round-six behavior) misreports a failed disk save as a missing peer.
+/// spec/IPC.md §5.
 #[derive(Debug)]
 pub enum DirectoryError {
     /// The target agent is not enrolled.

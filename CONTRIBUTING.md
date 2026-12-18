@@ -69,9 +69,9 @@ make verify
 
 ## Constraints
 
-### File size
+### File size and cohesion
 
-All source files must stay **under 500 lines**. If a file approaches this limit, split it into a subdirectory module. This ensures any file can be parsed in a single read.
+Split modules along genuine responsibility boundaries, not an artificial line cap. CI enforces a **1,000-line monolith guardrail** on `.rs` files so cohesive owners (like `ConnectionManager`, `PeerDirectory`, `RequestBroker`, or `IpcServer`) stay intact in one file without growing into unstructured monoliths.
 
 ### Module structure conventions
 
@@ -123,7 +123,7 @@ Tests live **inside their module's directory**, not at the `src/` root.
 
 #### When to split a file
 
-Split proactively when a file exceeds **~400 lines** or when a logically distinct responsibility can be cleanly separated (e.g., `ipc/server.rs` → `ipc/server.rs` + `ipc/client_handler.rs`). Don't wait until the 500-line limit forces an awkward split.
+Split when a logically distinct responsibility can be cleanly separated (e.g., `ipc/server.rs` + `ipc/client_handler.rs` + `ipc/line_reader.rs`, or `transport/epochs.rs` as a standalone type), or when a file approaches the 1,000-line monolith guardrail. Avoid `#[path = "..."]` child-module splits that fracture one `impl` block across multiple files solely for line counts.
 
 ### Code style
 

@@ -11,7 +11,7 @@ Usability > correctness > consistency with spec.
 - `run.rs`: CLI struct (`Cli`), `Commands` enum, `run()` entrypoint, argument parsing.
 - `examples.rs`: Annotated example interactions for `axon examples`.
 - `mod.rs`: App module declarations.
-- `cli/`: CLI helpers — `ipc_client.rs` (daemon communication), `format.rs` (output formatting), `config_cmd.rs` (config get/set/list), `identity_output.rs`, `notify_payload.rs`.
+- `cli/`: CLI helpers — `ipc_client.rs` (typed `DaemonOutcome<T>` IPC client + bounded reads), `format.rs` (typed human/JSON renderers), `config_cmd.rs` (config get/set/list).
 - `doctor/`: Doctor diagnostics — `mod.rs` (report runner), `identity_check.rs`, `checks/` (split check modules).
 
 ## Guardrails
@@ -24,7 +24,7 @@ Usability > correctness > consistency with spec.
 
 ## Test targets
 
-- Unit: `run_tests.rs`, `cli/config_cmd_tests.rs`, `cli/format_tests.rs`, `cli/ipc_client_tests.rs`, `cli/notify_payload_tests.rs`
+- Unit: `run_tests.rs`, `cli/config_cmd_tests.rs`, `cli/format_tests.rs`, `cli/ipc_client_tests.rs`
 - CLI contract: `axon/tests/cli_contract/`, `axon/tests/cli_contract_config.rs`
 - Doctor contract: `axon/tests/doctor_contract.rs`
 - Spec compliance: `axon/tests/spec_compliance/cli_help.rs`
