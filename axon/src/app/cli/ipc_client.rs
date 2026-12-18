@@ -1,24 +1,106 @@
+//! Typed, bounded Unix-socket IPC client for the AXON CLI.
+//!
+//! Sends serialized [`IpcCommand`] values, reads replies with the shared
+//! [`read_bounded_line`] frame bound before allocation grows, skips
+//! unsolicited broadcast events, validates boolean `ok` and typed success
+//! fields, and preserves the raw JSON [`Value`] so `--json` output retains
+//! unknown forward-compatible fields.
+
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axon::config::AxonPaths;
-use axon::ipc::{IpcCommand, IpcSendKind, MAX_IPC_LINE_LENGTH, ReadLineOutcome, read_bounded_line};
+use axon::ipc::{IpcCommand, MAX_IPC_LINE_LENGTH, ReadLineOutcome, read_bounded_line};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResponseMode {
-    Generic,
-    Request,
+/// Validated outcome of one CLI IPC exchange.
+///
+/// Both variants retain the raw JSON `Value` so `--json` preserves unknown
+/// forward-compatible fields without losing type safety on the human rendering
+/// and exit-code paths.
+#[derive(Debug)]
+pub enum DaemonOutcome<T> {
+    Ok { raw: Value, data: T },
+    Err { raw: Value, exit_code: ExitCode },
 }
 
-/// Enforce the client side of the IPC line limit BEFORE connecting.
-///
-/// The 65,536-byte limit INCLUDES the trailing newline (spec/IPC.md §2):
-/// a body of exactly 65,536 bytes plus newline is a 65,537-byte frame the
-/// daemon must reject.
+#[derive(Debug, Deserialize)]
+pub struct StatusReply {
+    pub uptime_secs: u64,
+    pub peers_connected: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WhoamiReply {
+    pub agent_id: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub version: String,
+    pub uptime_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerEntry {
+    pub agent_id: String,
+    #[allow(dead_code)]
+    pub public_key: String,
+    pub trust: String,
+    pub locators: Vec<String>,
+    pub status: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeersReply {
+    pub peers: Vec<PeerEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerChangedReply {
+    #[allow(dead_code)]
+    pub agent_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessageReply {
+    #[allow(dead_code)]
+    pub msg_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmbeddedResponse {
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendRequestReply {
+    #[allow(dead_code)]
+    pub msg_id: String,
+    pub response: EmbeddedResponse,
+}
+
+impl SendRequestReply {
+    pub fn exit_code(&self) -> ExitCode {
+        if self.response.kind == "error" {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Enforce the client side of the IPC line limit BEFORE connecting
+/// (spec/IPC.md §2: 65,536 bytes inclusive of the trailing newline).
 pub fn validate_command_line(line: &str) -> Result<()> {
     if line.len() + 1 > MAX_IPC_LINE_LENGTH {
         bail!(
@@ -33,43 +115,20 @@ pub fn is_unsolicited_event(decoded: &Value) -> bool {
     decoded.get("event").is_some() && decoded.get("ok").is_none()
 }
 
-pub fn daemon_reply_exit_code(response: &Value, mode: ResponseMode) -> ExitCode {
-    match response.get("ok").and_then(Value::as_bool) {
-        Some(false) => {
-            if response.get("error").and_then(Value::as_str) == Some("timeout") {
-                return ExitCode::from(3);
-            }
-            return ExitCode::from(2);
-        }
-        Some(true) => {}
-        None => return ExitCode::from(1),
-    }
-
-    if mode == ResponseMode::Request
-        && response
-            .get("response")
-            .and_then(|inner| inner.get("kind"))
-            .and_then(Value::as_str)
-            == Some("error")
-    {
-        return ExitCode::from(2);
-    }
-
-    ExitCode::SUCCESS
-}
-
 pub fn render_json(value: &Value) -> Result<String> {
     serde_json::to_string_pretty(value).context("failed to encode response output")
 }
 
-/// Validate a decoded daemon reply against the required fields for `command`
-/// (spec/IPC.md §4, §5).
+/// Parse and validate a decoded daemon reply into [`DaemonOutcome<T>`].
 ///
-/// Unknown fields are preserved on the caller's [`Value`] for forward-
-/// compatible `--json` output; missing or wrong-typed required fields fail
-/// closed as a local IPC error instead of masquerading as success.
-pub fn validate_daemon_reply(command: &IpcCommand, response: &Value) -> Result<()> {
-    let Some(object) = response.as_object() else {
+/// Missing or non-boolean `ok`, missing error codes on failure, or missing /
+/// wrong-typed required fields on success fail closed as a local IPC error
+/// (exit code 1) instead of masquerading as success.
+pub fn parse_daemon_reply<T: DeserializeOwned>(
+    command_name: &str,
+    raw: Value,
+) -> Result<DaemonOutcome<T>> {
+    let Some(object) = raw.as_object() else {
         bail!("malformed daemon reply: expected a JSON object");
     };
     let Some(ok) = object.get("ok").and_then(Value::as_bool) else {
@@ -86,150 +145,23 @@ pub fn validate_daemon_reply(command: &IpcCommand, response: &Value) -> Result<(
         {
             bail!("malformed daemon error reply for '{error}': 'message' must be a string");
         }
-        return Ok(());
+        let exit_code = if error == "timeout" {
+            ExitCode::from(3)
+        } else {
+            ExitCode::from(2)
+        };
+        return Ok(DaemonOutcome::Err { raw, exit_code });
     }
 
-    match command {
-        IpcCommand::Status { .. } => {
-            validate_shape::<StatusReplyShape>(response, "status")?;
-        }
-        IpcCommand::Whoami { .. } => {
-            validate_shape::<WhoamiReplyShape>(response, "whoami")?;
-        }
-        IpcCommand::Peers { .. } => {
-            validate_shape::<PeersReplyShape>(response, "peers")?;
-        }
-        IpcCommand::AddPeer { .. } | IpcCommand::RemovePeer { .. } => {
-            validate_shape::<PeerChangedReplyShape>(response, command.cmd_name())?;
-        }
-        IpcCommand::Send {
-            kind: IpcSendKind::Message,
-            ..
-        } => {
-            validate_shape::<SendMessageReplyShape>(response, "send(message)")?;
-        }
-        IpcCommand::Send {
-            kind: IpcSendKind::Request | IpcSendKind::Describe,
-            ..
-        } => {
-            validate_shape::<SendRequestReplyShape>(response, "send(request)")?;
-        }
-        IpcCommand::WhoCan { .. } => {
-            validate_shape::<WhoCanReplyShape>(response, "who_can")?;
-        }
-        IpcCommand::Serve { .. } => {
-            validate_shape::<ServingReplyShape>(response, "serve")?;
-        }
-        IpcCommand::Reply { .. } => {
-            validate_shape::<RepliedReplyShape>(response, "reply")?;
-        }
-    }
-    Ok(())
+    let data: T = serde_json::from_value(raw.clone())
+        .with_context(|| format!("malformed daemon reply for '{command_name}'"))?;
+    Ok(DaemonOutcome::Ok { raw, data })
 }
 
-fn validate_shape<T: for<'de> Deserialize<'de>>(response: &Value, command: &str) -> Result<()> {
-    serde_json::from_value::<T>(response.clone())
-        .map(|_| ())
-        .with_context(|| format!("malformed daemon reply for '{command}'"))
-}
-
-#[derive(Deserialize)]
-struct StatusReplyShape {
-    #[allow(dead_code)]
-    uptime_secs: u64,
-    #[allow(dead_code)]
-    peers_connected: u64,
-    #[allow(dead_code)]
-    messages_sent: u64,
-    #[allow(dead_code)]
-    messages_received: u64,
-}
-
-#[derive(Deserialize)]
-struct WhoamiReplyShape {
-    #[allow(dead_code)]
-    agent_id: String,
-    #[allow(dead_code)]
-    public_key: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    name: Option<String>,
-    #[allow(dead_code)]
-    version: String,
-    #[allow(dead_code)]
-    uptime_secs: u64,
-}
-
-#[derive(Deserialize)]
-struct PeerEntryShape {
-    #[allow(dead_code)]
-    agent_id: String,
-    #[allow(dead_code)]
-    public_key: String,
-    #[allow(dead_code)]
-    trust: String,
-    #[allow(dead_code)]
-    locators: Vec<String>,
-    #[allow(dead_code)]
-    status: String,
-}
-
-#[derive(Deserialize)]
-struct PeersReplyShape {
-    #[allow(dead_code)]
-    peers: Vec<PeerEntryShape>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    truncated: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct PeerChangedReplyShape {
-    #[allow(dead_code)]
-    agent_id: String,
-}
-
-#[derive(Deserialize)]
-struct SendMessageReplyShape {
-    #[allow(dead_code)]
-    msg_id: String,
-}
-
-#[derive(Deserialize)]
-struct EmbeddedResponseShape {
-    #[allow(dead_code)]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-struct SendRequestReplyShape {
-    #[allow(dead_code)]
-    msg_id: String,
-    #[allow(dead_code)]
-    response: EmbeddedResponseShape,
-}
-
-#[derive(Deserialize)]
-struct WhoCanReplyShape {
-    #[allow(dead_code)]
-    matches: Vec<Value>,
-    #[allow(dead_code)]
-    unreachable: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ServingReplyShape {
-    #[allow(dead_code)]
-    serving: bool,
-}
-
-#[derive(Deserialize)]
-struct RepliedReplyShape {
-    #[allow(dead_code)]
-    request_id: String,
-}
-
-pub async fn send_ipc(paths: &AxonPaths, command: &IpcCommand) -> Result<Value> {
+pub async fn send_typed<T: DeserializeOwned>(
+    paths: &AxonPaths,
+    command: &IpcCommand,
+) -> Result<DaemonOutcome<T>> {
     let line = serde_json::to_string(command).context("failed to serialize IPC command")?;
     validate_command_line(&line)?;
 
@@ -290,9 +222,8 @@ pub async fn send_ipc(paths: &AxonPaths, command: &IpcCommand) -> Result<Value> 
             tracing::debug!("skipping unsolicited IPC event");
             continue;
         }
-        validate_daemon_reply(command, &decoded)?;
         tracing::debug!("received IPC command response");
-        return Ok(decoded);
+        return parse_daemon_reply(command.cmd_name(), decoded);
     }
 }
 

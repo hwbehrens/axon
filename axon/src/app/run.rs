@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "generate-docs")]
 use clap::CommandFactory;
 use clap::{Parser, Subcommand};
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
 
 use axon::config::{AxonPaths, Config};
@@ -16,6 +16,10 @@ use axon::message::AgentId;
 use axon::peer_directory::PeerLocator;
 use axon::peer_token;
 
+use super::cli::ipc_client::{
+    DaemonOutcome, PeerChangedReply, PeersReply, SendMessageReply, SendRequestReply, StatusReply,
+    WhoamiReply, send_typed,
+};
 use super::{cli, doctor, examples};
 
 #[derive(Debug, Parser)]
@@ -167,21 +171,24 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let paths = resolve_paths()?;
             let to = AgentId::parse(&agent_id)?;
-            let payload = json!({ "message": message });
             let command = IpcCommand::Send {
                 to,
                 kind: IpcSendKind::Request,
-                payload,
+                payload: json!({ "message": message }),
                 timeout_secs: Some(timeout),
                 ref_id: None,
                 req_id: None,
             };
-            let response = cli::ipc_client::send_ipc(&paths, &command).await?;
-            print_json_value(&response)?;
-            return Ok(cli::ipc_client::daemon_reply_exit_code(
-                &response,
-                cli::ipc_client::ResponseMode::Request,
-            ));
+            return match send_typed::<SendRequestReply>(&paths, &command).await? {
+                DaemonOutcome::Ok { raw, data } => {
+                    print_json_value(&raw)?;
+                    Ok(data.exit_code())
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Notify {
             agent_id,
@@ -190,54 +197,63 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let paths = resolve_paths()?;
             let to = AgentId::parse(&agent_id)?;
-            let parsed_data = cli::notify_payload::parse_notify_payload(&data, json)?;
-            let payload = json!({ "data": parsed_data });
+            let parsed_data = parse_notify_payload(&data, json)?;
             let command = IpcCommand::Send {
                 to,
                 kind: IpcSendKind::Message,
-                payload,
+                payload: json!({ "data": parsed_data }),
                 timeout_secs: None,
                 ref_id: None,
                 req_id: None,
             };
-            let response = cli::ipc_client::send_ipc(&paths, &command).await?;
-            print_json_value(&response)?;
-            return Ok(cli::ipc_client::daemon_reply_exit_code(
-                &response,
-                cli::ipc_client::ResponseMode::Generic,
-            ));
+            return match send_typed::<SendMessageReply>(&paths, &command).await? {
+                DaemonOutcome::Ok { raw, .. } => {
+                    print_json_value(&raw)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Peers { json } => {
             let paths = resolve_paths()?;
-            let response =
-                cli::ipc_client::send_ipc(&paths, &IpcCommand::Peers { req_id: None }).await?;
-            if json {
-                print_json_value(&response)?;
-            } else if let Some(rendered) = cli::format::render_peers_human(&response) {
-                println!("{rendered}");
-            } else {
-                print_json_value(&response)?;
-            }
-            return Ok(cli::ipc_client::daemon_reply_exit_code(
-                &response,
-                cli::ipc_client::ResponseMode::Generic,
-            ));
+            return match send_typed::<PeersReply>(&paths, &IpcCommand::Peers { req_id: None })
+                .await?
+            {
+                DaemonOutcome::Ok { raw, data } => {
+                    if json {
+                        print_json_value(&raw)?;
+                    } else {
+                        println!("{}", cli::format::render_peers_human(&data));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Status { json } => {
             let paths = resolve_paths()?;
-            let response =
-                cli::ipc_client::send_ipc(&paths, &IpcCommand::Status { req_id: None }).await?;
-            if json {
-                print_json_value(&response)?;
-            } else if let Some(rendered) = cli::format::render_status_human(&response) {
-                println!("{rendered}");
-            } else {
-                print_json_value(&response)?;
-            }
-            return Ok(cli::ipc_client::daemon_reply_exit_code(
-                &response,
-                cli::ipc_client::ResponseMode::Generic,
-            ));
+            return match send_typed::<StatusReply>(&paths, &IpcCommand::Status { req_id: None })
+                .await?
+            {
+                DaemonOutcome::Ok { raw, data } => {
+                    if json {
+                        print_json_value(&raw)?;
+                    } else {
+                        println!("{}", cli::format::render_status_human(&data));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Identity { json, addr } => {
             let paths = resolve_paths()?;
@@ -251,7 +267,7 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
                 .context("failed to construct peer URI")?;
             if json {
                 let (addr_host, addr_port) = split_addr_port(&addr)?;
-                let rendered = cli::identity_output::render_identity_json(
+                let rendered = cli::format::render_identity_json(
                     identity.agent_id(),
                     identity.public_key_base64(),
                     &addr_host,
@@ -260,7 +276,7 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
                 )?;
                 println!("{rendered}");
             } else {
-                println!("{}", cli::identity_output::render_identity_human(&uri));
+                println!("{}", cli::format::render_identity_human(&uri));
             }
         }
         Commands::Connect { peer } => {
@@ -287,48 +303,52 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
                     agent_id.to_string(),
                 )
             };
-            let response = cli::ipc_client::send_ipc(&paths, &command).await?;
-            if response.get("ok") != Some(&json!(true)) {
-                print_json_value(&response)?;
-                return Ok(cli::ipc_client::daemon_reply_exit_code(
-                    &response,
-                    cli::ipc_client::ResponseMode::Generic,
-                ));
-            }
-            println!("✓ Enrolled peer {label}");
+            return match send_typed::<PeerChangedReply>(&paths, &command).await? {
+                DaemonOutcome::Ok { .. } => {
+                    println!("✓ Enrolled peer {label}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Forget { agent_id } => {
             let paths = resolve_paths()?;
-            let parsed = AgentId::parse(&agent_id)?;
             let command = IpcCommand::RemovePeer {
-                agent_id: parsed,
+                agent_id: AgentId::parse(&agent_id)?,
                 req_id: None,
             };
-            let response = cli::ipc_client::send_ipc(&paths, &command).await?;
-            if response.get("ok") != Some(&json!(true)) {
-                print_json_value(&response)?;
-                return Ok(cli::ipc_client::daemon_reply_exit_code(
-                    &response,
-                    cli::ipc_client::ResponseMode::Generic,
-                ));
-            }
-            println!("✓ Revoked peer {agent_id}");
+            return match send_typed::<PeerChangedReply>(&paths, &command).await? {
+                DaemonOutcome::Ok { .. } => {
+                    println!("✓ Revoked peer {agent_id}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Whoami { json } => {
             let paths = resolve_paths()?;
-            let response =
-                cli::ipc_client::send_ipc(&paths, &IpcCommand::Whoami { req_id: None }).await?;
-            if json {
-                print_json_value(&response)?;
-            } else if let Some(rendered) = cli::format::render_whoami_human(&response) {
-                println!("{rendered}");
-            } else {
-                print_json_value(&response)?;
-            }
-            return Ok(cli::ipc_client::daemon_reply_exit_code(
-                &response,
-                cli::ipc_client::ResponseMode::Generic,
-            ));
+            return match send_typed::<WhoamiReply>(&paths, &IpcCommand::Whoami { req_id: None })
+                .await?
+            {
+                DaemonOutcome::Ok { raw, data } => {
+                    if json {
+                        print_json_value(&raw)?;
+                    } else {
+                        println!("{}", cli::format::render_whoami_human(&data));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                DaemonOutcome::Err { raw, exit_code } => {
+                    print_json_value(&raw)?;
+                    Ok(exit_code)
+                }
+            };
         }
         Commands::Doctor(args) => {
             let paths = resolve_paths()?;
@@ -361,9 +381,16 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_json_value(value: &serde_json::Value) -> Result<()> {
+fn print_json_value(value: &Value) -> Result<()> {
     println!("{}", cli::ipc_client::render_json(value)?);
     Ok(())
+}
+
+fn parse_notify_payload(data: &str, parse_json: bool) -> Result<Value> {
+    if !parse_json {
+        return Ok(json!(data));
+    }
+    serde_json::from_str(data).map_err(|err| anyhow!("invalid JSON for --json payload: {err}"))
 }
 
 #[cfg(feature = "generate-docs")]

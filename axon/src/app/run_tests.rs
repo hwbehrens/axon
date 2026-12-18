@@ -127,3 +127,17 @@ fn select_identity_addr_falls_back_to_local_host_without_network_probe() {
     assert!(!host.is_empty());
     assert_eq!(port, 7300);
 }
+
+#[test]
+fn notify_payload_respects_literal_and_json_modes() {
+    assert_eq!(
+        parse_notify_payload("{bad", false).expect("literal mode keeps text"),
+        json!("{bad")
+    );
+    assert_eq!(
+        parse_notify_payload("{\"x\":1}", true).expect("json mode parses object"),
+        json!({"x": 1})
+    );
+    let err = parse_notify_payload("{bad", true).expect_err("invalid json fails");
+    assert!(err.to_string().contains("invalid JSON"));
+}
