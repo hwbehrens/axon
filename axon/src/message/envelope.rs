@@ -92,7 +92,26 @@ impl<'de> Deserialize<'de> for MessageKind {
     }
 }
 
-/// Typed agent identity string (e.g. `ed25519.<32 hex chars>`).
+/// Cryptographic identity scheme identified by an [`AgentId`] prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityScheme {
+    /// Legacy v1 Ed25519 identity (`ed25519.<32 lowercase hex chars>`,
+    /// 128-bit truncated SHA-256).
+    Ed25519,
+    /// Hybrid post-quantum Ed25519 + ML-DSA-65 identity (`pq1.<52 lowercase
+    /// RFC 4648 base32 chars>`, full 256-bit SHA-256 commitment).
+    Pq1,
+}
+
+/// Canonical byte length of a hybrid Ed25519 (32 B) + ML-DSA-65 (1,952 B)
+/// public key blob.
+pub const HYBRID_ED25519_MLDSA65_PUBKEY_LEN: usize = 32 + 1952;
+
+const PQ1_AGENT_ID_DOMAIN: &[u8] = b"axon-pq1-identity-v1\0";
+const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// Typed agent identity string (`pq1.<52 base32 chars>` or legacy
+/// `ed25519.<32 hex chars>`).
 ///
 /// See `spec/SPEC.md` §1 and `spec/WIRE_FORMAT.md` §2.2 for derivation rules.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,22 +120,40 @@ pub struct AgentId(String);
 impl AgentId {
     pub const PREFIX: &'static str = "ed25519.";
     pub const HEX_LENGTH: usize = 32;
+    pub const PQ1_PREFIX: &'static str = "pq1.";
+    pub const PQ1_BASE32_LENGTH: usize = 52;
 
     pub fn parse(input: &str) -> Result<Self> {
-        let (prefix, hex) = input
+        let (prefix, body) = input
             .split_once('.')
             .ok_or_else(|| anyhow::anyhow!("agent_id must contain an algorithm prefix"))?;
-        if !prefix.eq_ignore_ascii_case("ed25519") {
-            bail!("unsupported agent_id algorithm '{prefix}'");
+        if prefix.eq_ignore_ascii_case("ed25519") {
+            if body.len() != Self::HEX_LENGTH || !body.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("agent_id must contain exactly 32 hexadecimal characters");
+            }
+            return Ok(Self(format!(
+                "{}{}",
+                Self::PREFIX,
+                body.to_ascii_lowercase()
+            )));
         }
-        if hex.len() != Self::HEX_LENGTH || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("agent_id must contain exactly 32 hexadecimal characters");
+        if prefix.eq_ignore_ascii_case("pq1") {
+            let normalized = normalize_canonical_base32_256(body)?;
+            return Ok(Self(format!("{}{normalized}", Self::PQ1_PREFIX)));
         }
-        Ok(Self(format!(
-            "{}{}",
-            Self::PREFIX,
-            hex.to_ascii_lowercase()
-        )))
+        bail!("unsupported agent_id algorithm '{prefix}'")
+    }
+
+    pub fn scheme(&self) -> IdentityScheme {
+        if self.0.starts_with(Self::PQ1_PREFIX) {
+            IdentityScheme::Pq1
+        } else {
+            IdentityScheme::Ed25519
+        }
+    }
+
+    pub fn is_pqc(&self) -> bool {
+        self.scheme() == IdentityScheme::Pq1
     }
 
     pub fn from_pubkey_bytes(pubkey: &[u8]) -> Result<Self> {
@@ -135,10 +172,52 @@ impl AgentId {
         Ok(Self(out))
     }
 
+    /// Derive a 256-bit quantum-resistant `pq1.<52 base32>` Agent ID from the
+    /// canonical hybrid `ed25519_pk (32 B) || mldsa65_pk (1,952 B)` keypair.
+    pub fn from_hybrid_pubkey_bytes(ed25519_pk: &[u8; 32], mldsa65_pk: &[u8]) -> Result<Self> {
+        if mldsa65_pk.len() != HYBRID_ED25519_MLDSA65_PUBKEY_LEN - 32 {
+            bail!(
+                "ML-DSA-65 public key must contain exactly 1952 bytes, got {}",
+                mldsa65_pk.len()
+            );
+        }
+        let mut ctx = ring::digest::Context::new(&SHA256);
+        ctx.update(PQ1_AGENT_ID_DOMAIN);
+        ctx.update(ed25519_pk);
+        ctx.update(mldsa65_pk);
+        let digest = ctx.finish();
+        let digest_bytes: &[u8; 32] = digest
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 produces 32 bytes");
+        Ok(Self(format!(
+            "{}{}",
+            Self::PQ1_PREFIX,
+            encode_base32_256(digest_bytes)
+        )))
+    }
+
+    /// Derive a `pq1` Agent ID from a concatenated 1,984-byte
+    /// `ed25519_pk || mldsa65_pk` public key blob.
+    pub fn from_hybrid_pubkey_blob(blob: &[u8]) -> Result<Self> {
+        if blob.len() != HYBRID_ED25519_MLDSA65_PUBKEY_LEN {
+            bail!(
+                "hybrid public key must contain exactly {HYBRID_ED25519_MLDSA65_PUBKEY_LEN} bytes, got {}",
+                blob.len()
+            );
+        }
+        let (ed, mldsa) = blob.split_at(32);
+        let ed_arr: &[u8; 32] = ed.try_into().expect("32-byte slice");
+        Self::from_hybrid_pubkey_bytes(ed_arr, mldsa)
+    }
+
     pub fn from_pubkey_base64(pubkey: &str) -> Result<Self> {
         let bytes = STANDARD
             .decode(pubkey.trim())
             .map_err(|err| anyhow::anyhow!("public key is not valid base64: {err}"))?;
+        if bytes.len() == HYBRID_ED25519_MLDSA65_PUBKEY_LEN {
+            return Self::from_hybrid_pubkey_blob(&bytes);
+        }
         Self::from_pubkey_bytes(&bytes)
     }
 
@@ -149,6 +228,58 @@ impl AgentId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Encode 32 bytes (256 bits) as 52 lowercase unpadded RFC 4648 base32 chars.
+fn encode_base32_256(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(AgentId::PQ1_BASE32_LENGTH);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in bytes {
+        acc = (acc << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((acc >> bits) & 0x1f) as usize;
+            out.push(BASE32_LOWER[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((acc << (5 - bits)) & 0x1f) as usize;
+        out.push(BASE32_LOWER[idx] as char);
+    }
+    debug_assert_eq!(out.len(), AgentId::PQ1_BASE32_LENGTH);
+    out
+}
+
+/// Validate and normalize a 52-char RFC 4648 base32 encoding of a 256-bit
+/// digest, rejecting non-alphabet bytes and non-zero trailing padding bits so
+/// the representation is canonical and bijective.
+fn normalize_canonical_base32_256(input: &str) -> Result<String> {
+    if input.len() != AgentId::PQ1_BASE32_LENGTH {
+        bail!(
+            "pq1 agent_id must contain exactly {} base32 characters",
+            AgentId::PQ1_BASE32_LENGTH
+        );
+    }
+    let mut out = String::with_capacity(AgentId::PQ1_BASE32_LENGTH);
+    let mut last_val = 0u8;
+    for b in input.bytes() {
+        let lower = b.to_ascii_lowercase();
+        let val = match lower {
+            b'a'..=b'z' => lower - b'a',
+            b'2'..=b'7' => lower - b'2' + 26,
+            _ => bail!("pq1 agent_id must contain only RFC 4648 base32 characters [a-z2-7]"),
+        };
+        last_val = val;
+        out.push(lower as char);
+    }
+    // 52 * 5 = 260 bits for a 256-bit digest -> the 4 LSBs of the final char
+    // must be zero for canonical encoding.
+    if (last_val & 0x0f) != 0 {
+        bail!("pq1 agent_id has non-canonical trailing base32 padding bits");
+    }
+    Ok(out)
 }
 
 impl std::fmt::Display for AgentId {

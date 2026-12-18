@@ -65,6 +65,8 @@ pub struct AxonPaths {
     pub root: PathBuf,
     pub identity_key: PathBuf,
     pub identity_pub: PathBuf,
+    pub pqc_identity_key: PathBuf,
+    pub pqc_identity_pub: PathBuf,
     pub config: PathBuf,
     pub peers: PathBuf,
     pub legacy_known_peers: PathBuf,
@@ -110,6 +112,8 @@ impl AxonPaths {
         Self {
             identity_key: root.join("identity.key"),
             identity_pub: root.join("identity.pub"),
+            pqc_identity_key: root.join("identity.pqc.key"),
+            pqc_identity_pub: root.join("identity.pqc.pub"),
             config: root.join("config.yaml"),
             peers: root.join("peers.json"),
             legacy_known_peers: root.join("known_peers.json"),

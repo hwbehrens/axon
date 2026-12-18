@@ -1,3 +1,5 @@
+mod hybrid_cert;
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -6,6 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ml_dsa::{ExpandedSigningKey, MlDsa65};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair as RingKeyPair};
@@ -14,20 +17,31 @@ use zeroize::Zeroizing;
 use crate::config::AxonPaths;
 use crate::message::AgentId;
 
+pub use hybrid_cert::{
+    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HYBRID_SIG_LEN, HYBRID_SPKI_PREFIX, HybridPublicKey,
+    MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN, encode_hybrid_spki, extract_hybrid_pubkey_from_cert_der,
+    extract_subject_dn_from_cert_der,
+};
+
 #[derive(Clone)]
 pub struct Identity {
     seed: Zeroizing<[u8; 32]>,
     public_key: [u8; 32],
     agent_id: String,
     public_key_base64: String,
+    mldsa_seed: Zeroizing<[u8; 32]>,
+    mldsa_public_key: [u8; MLDSA65_PUBKEY_LEN],
+    pq_agent_id: String,
+    hybrid_public_key_base64: String,
 }
 
-// Deliberately redact `seed` so private key material never leaks into logs or
+// Deliberately redact private seeds so key material never leaks into logs or
 // panic output.
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
             .field("agent_id", &self.agent_id)
+            .field("pq_agent_id", &self.pq_agent_id)
             .field("public_key_base64", &self.public_key_base64)
             .finish_non_exhaustive()
     }
@@ -41,33 +55,48 @@ pub struct QuicCertificate {
     pub key_der: Zeroizing<Vec<u8>>,
 }
 
+/// Ephemeral self-signed composite Ed25519 + ML-DSA-65 X.509v3 certificate
+/// paired with the zeroizable private signing seeds needed by TLS 1.3.
+#[derive(Clone)]
+pub struct HybridQuicCertificate {
+    pub cert_der: Vec<u8>,
+    pub ed25519_seed: Zeroizing<[u8; 32]>,
+    pub ed25519_pubkey: [u8; ED25519_PUBKEY_LEN],
+    pub mldsa65_seed: Zeroizing<[u8; 32]>,
+    pub mldsa65_pubkey: [u8; MLDSA65_PUBKEY_LEN],
+}
+
 impl Identity {
     pub fn load_or_generate(paths: &AxonPaths) -> Result<Self> {
         paths.ensure_root_exists()?;
 
-        let seed = match load_existing_seed(&paths.identity_key)? {
-            Some(seed) => seed,
-            None => {
-                let mut seed = Zeroizing::new([0u8; 32]);
-                SystemRandom::new()
-                    .fill(&mut *seed)
-                    .map_err(|_| anyhow!("failed to gather randomness"))?;
-                write_seed_as_base64(&paths.identity_key, &seed)?;
-                seed
-            }
-        };
-
+        let seed = load_or_generate_seed(&paths.identity_key)?;
         let public_key = derive_public_key_from_seed(&seed)?;
         let pubkey_b64 = STANDARD.encode(public_key);
         sync_public_key_file(&paths.identity_pub, &pubkey_b64)?;
-
         let agent_id = derive_agent_id(&public_key);
+
+        let mldsa_seed = load_or_generate_seed(&paths.pqc_identity_key)?;
+        let mldsa_public_key = derive_mldsa65_public_key_from_seed(&mldsa_seed)?;
+        let pq_agent_id =
+            AgentId::from_hybrid_pubkey_bytes(&public_key, &mldsa_public_key)?.to_string();
+        let hybrid_blob = HybridPublicKey {
+            ed25519: public_key,
+            mldsa65: mldsa_public_key,
+        }
+        .to_blob();
+        let hybrid_public_key_base64 = STANDARD.encode(&hybrid_blob);
+        sync_public_key_file(&paths.pqc_identity_pub, &hybrid_public_key_base64)?;
 
         Ok(Self {
             seed,
             public_key,
             agent_id,
             public_key_base64: pubkey_b64,
+            mldsa_seed,
+            mldsa_public_key,
+            pq_agent_id,
+            hybrid_public_key_base64,
         })
     }
 
@@ -75,12 +104,42 @@ impl Identity {
         &self.agent_id
     }
 
+    pub fn pq_agent_id(&self) -> &str {
+        &self.pq_agent_id
+    }
+
     pub fn public_key_base64(&self) -> &str {
         &self.public_key_base64
     }
 
+    pub fn hybrid_public_key_base64(&self) -> &str {
+        &self.hybrid_public_key_base64
+    }
+
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.public_key
+    }
+
+    pub fn mldsa65_public_key_bytes(&self) -> &[u8; MLDSA65_PUBKEY_LEN] {
+        &self.mldsa_public_key
+    }
+
+    pub fn make_hybrid_quic_certificate(&self) -> Result<HybridQuicCertificate> {
+        let mldsa_sk = ExpandedSigningKey::<MlDsa65>::from_seed(&(*self.mldsa_seed).into());
+        let cert_der = hybrid_cert::build_hybrid_self_signed_cert_der(
+            &self.pq_agent_id,
+            &self.seed,
+            &self.public_key,
+            &mldsa_sk,
+            &self.mldsa_public_key,
+        )?;
+        Ok(HybridQuicCertificate {
+            cert_der,
+            ed25519_seed: self.seed.clone(),
+            ed25519_pubkey: self.public_key,
+            mldsa65_seed: self.mldsa_seed.clone(),
+            mldsa65_pubkey: self.mldsa_public_key,
+        })
     }
 
     pub fn make_quic_certificate(&self) -> Result<QuicCertificate> {
@@ -240,6 +299,30 @@ fn load_existing_seed(path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
     Ok(Some(seed))
 }
 
+fn load_or_generate_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    match load_existing_seed(path)? {
+        Some(seed) => Ok(seed),
+        None => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            SystemRandom::new()
+                .fill(&mut *seed)
+                .map_err(|_| anyhow!("failed to gather randomness"))?;
+            write_seed_as_base64(path, &seed)?;
+            Ok(seed)
+        }
+    }
+}
+
+fn derive_mldsa65_public_key_from_seed(seed: &[u8; 32]) -> Result<[u8; MLDSA65_PUBKEY_LEN]> {
+    let sk = ExpandedSigningKey::<MlDsa65>::from_seed(&(*seed).into());
+    let vk_bytes = sk.verifying_key().encode();
+    let out: [u8; MLDSA65_PUBKEY_LEN] = vk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("unexpected ML-DSA-65 verifying key length"))?;
+    Ok(out)
+}
+
 fn derive_public_key_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
     let key_pair = Ed25519KeyPair::from_seed_unchecked(seed)
         .map_err(|_| anyhow!("failed to derive Ed25519 public key from seed"))?;
@@ -269,7 +352,12 @@ fn sync_public_key_file(path: &Path, pubkey_b64: &str) -> Result<()> {
                 && file.metadata().is_ok_and(|m| m.file_type().is_file())
             {
                 let mut existing = String::new();
-                if file.take(256).read_to_string(&mut existing).is_ok() && existing == pubkey_b64 {
+                if file
+                    .take((pubkey_b64.len() as u64).saturating_add(16))
+                    .read_to_string(&mut existing)
+                    .is_ok()
+                    && existing == pubkey_b64
+                {
                     return Ok(());
                 }
             }
