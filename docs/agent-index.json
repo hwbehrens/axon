@@ -49,6 +49,7 @@
    "key_files": [
     "axon/src/transport/tls.rs",
     "axon/src/transport/quic_transport.rs",
+    "axon/src/transport/dialer.rs",
     "axon/src/transport/epochs.rs",
     "axon/src/transport/connection.rs",
     "axon/src/transport/connection_registry.rs",

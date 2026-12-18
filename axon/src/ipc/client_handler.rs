@@ -61,6 +61,10 @@ enum WriterCloseMode {
     FlushQueued,
 }
 
+async fn write_framed_line(write_half: &mut tokio::net::unix::OwnedWriteHalf, line: &str) -> bool {
+    write_half.write_all(line.as_bytes()).await.is_ok() && write_half.write_all(b"\n").await.is_ok()
+}
+
 fn spawn_writer(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     mut out_rx: mpsc::Receiver<Arc<str>>,
@@ -78,9 +82,7 @@ fn spawn_writer(
                 }
                 maybe_line = out_rx.recv() => {
                     let Some(line) = maybe_line else { break };
-                    if write_half.write_all(line.as_bytes()).await.is_err()
-                        || write_half.write_all(b"\n").await.is_err()
-                    {
+                    if !write_framed_line(&mut write_half, &line).await {
                         break;
                     }
                 }
@@ -89,9 +91,7 @@ fn spawn_writer(
 
         if matches!(close_mode, WriterCloseMode::FlushQueued) {
             while let Ok(line) = out_rx.try_recv() {
-                if write_half.write_all(line.as_bytes()).await.is_err()
-                    || write_half.write_all(b"\n").await.is_err()
-                {
+                if !write_framed_line(&mut write_half, &line).await {
                     break;
                 }
             }
@@ -183,35 +183,8 @@ pub(super) async fn handle_client(
             ReadLineOutcome::Line => {}
         }
 
-        let Ok(line) = std::str::from_utf8(&buf) else {
-            if !try_queue_error(&out_tx, IpcErrorCode::InvalidCommand, None) {
-                break;
-            }
-            continue;
-        };
-        match serde_json::from_str::<IpcCommand>(line) {
-            Ok(command) => {
-                if command
-                    .req_id()
-                    .is_some_and(|req_id| req_id.len() > MAX_REQ_ID_BYTES)
-                {
-                    if !try_queue_error(&out_tx, IpcErrorCode::InvalidCommand, None) {
-                        break;
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    result = cmd_tx.send(CommandEvent { client_id, command }) => {
-                        result.map_err(|_| anyhow::anyhow!("daemon command channel closed"))?;
-                    }
-                }
-            }
-            Err(_) => {
-                if !try_queue_error(&out_tx, IpcErrorCode::InvalidCommand, extract_req_id(line)) {
-                    break;
-                }
-            }
+        if !dispatch_raw_line(&buf, client_id, &out_tx, &cmd_tx, &cancel).await? {
+            break;
         }
     }
 
@@ -229,4 +202,39 @@ pub(super) async fn handle_client(
 
     cancel.cancel();
     Ok(())
+}
+
+async fn dispatch_raw_line(
+    buf: &[u8],
+    client_id: u64,
+    out_tx: &mpsc::Sender<Arc<str>>,
+    cmd_tx: &mpsc::Sender<CommandEvent>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let Ok(line) = std::str::from_utf8(buf) else {
+        return Ok(try_queue_error(out_tx, IpcErrorCode::InvalidCommand, None));
+    };
+    let command = match serde_json::from_str::<IpcCommand>(line) {
+        Ok(command) => command,
+        Err(_) => {
+            return Ok(try_queue_error(
+                out_tx,
+                IpcErrorCode::InvalidCommand,
+                extract_req_id(line),
+            ));
+        }
+    };
+    if command
+        .req_id()
+        .is_some_and(|req_id| req_id.len() > MAX_REQ_ID_BYTES)
+    {
+        return Ok(try_queue_error(out_tx, IpcErrorCode::InvalidCommand, None));
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => Ok(false),
+        result = cmd_tx.send(CommandEvent { client_id, command }) => {
+            result.map_err(|_| anyhow::anyhow!("daemon command channel closed"))?;
+            Ok(true)
+        }
+    }
 }

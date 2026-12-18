@@ -9,7 +9,8 @@ TLS security > protocol correctness > performance.
 ## File responsibilities
 
 - `tls.rs`: TLS server/client verifiers, Ed25519 SPKI OID verification, bounded pairing-hint rate limiter, and peer pinning enforcement (cert generation lives in `identity/mod.rs`).
-- `quic_transport.rs`: `ConnectionManager` — QUIC bind, non-blocking accept loop with bounded pre-auth handshakes, deadline-bounded/cancellable outbound dialing, send/retry, reconnect maintenance, and caller-detached `revoke_peer`.
+- `quic_transport.rs`: `ConnectionManager` — QUIC bind (`TransportConfig`), non-blocking accept loop with bounded pre-auth handshakes, send/retry, reconnect maintenance, and caller-detached `revoke_peer`.
+- `dialer.rs`: outbound dial target resolution, configured-first ordering, fair-share endpoint deadlines, dial-lock acquisition, and bounded/cancellable QUIC handshakes.
 - `epochs.rs`: standalone `EnrollmentEpochs` with O(1) copy-on-write `EpochSnapshot` captures and fail-closed synchronous admission gates.
 - `connection.rs`: established QUIC connection loop, stream framing, outbound send phases, and inbound uni/bidi stream handlers.
 - `connection_registry.rs`: generation-checked one-slot-per-peer connection ownership, monotonic `ConnectionId` allocation, cross-dial convergence, and gated admission.

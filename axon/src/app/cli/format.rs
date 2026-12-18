@@ -16,54 +16,65 @@ pub fn render_peers_human(reply: &PeersReply) -> String {
         };
     }
 
-    let mut rows: Vec<[String; 5]> = Vec::with_capacity(reply.peers.len());
-    for peer in &reply.peers {
-        let locators = if peer.locators.is_empty() {
-            "-".to_string()
-        } else {
-            peer.locators.join(",")
-        };
-        let display_name = peer.display_name.as_deref().unwrap_or("-").to_string();
-        rows.push([
-            peer.agent_id.clone(),
-            peer.trust.clone(),
-            peer.status.clone(),
-            locators,
-            display_name,
-        ]);
+    let rows = build_peer_rows(&reply.peers);
+    let widths = compute_peer_widths(&rows);
+    let mut rendered = format_peer_table(&rows, widths);
+    if reply.truncated {
+        rendered.push_str("\n\nNote: reply truncated; some peers or peer details were omitted.");
     }
+    rendered
+}
 
+fn build_peer_rows(peers: &[super::ipc_client::PeerEntry]) -> Vec<[String; 5]> {
+    peers
+        .iter()
+        .map(|peer| {
+            let locators = if peer.locators.is_empty() {
+                "-".to_string()
+            } else {
+                peer.locators.join(",")
+            };
+            let display_name = peer.display_name.as_deref().unwrap_or("-").to_string();
+            [
+                peer.agent_id.clone(),
+                peer.trust.clone(),
+                peer.status.clone(),
+                locators,
+                display_name,
+            ]
+        })
+        .collect()
+}
+
+fn compute_peer_widths(rows: &[[String; 5]]) -> [usize; 5] {
     let mut widths = [8usize, 5usize, 6usize, 8usize, 4usize];
-    for row in &rows {
+    for row in rows {
         for (idx, cell) in row.iter().enumerate() {
             widths[idx] = widths[idx].max(cell.len());
         }
     }
+    widths
+}
 
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}\n",
+fn format_peer_table(rows: &[[String; 5]], w: [usize; 5]) -> String {
+    let mut out = format!(
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}\n{}  {}  {}  {}  {}\n",
         "AGENT_ID",
         "TRUST",
         "STATUS",
         "LOCATORS",
         "NAME",
-        w0 = widths[0],
-        w1 = widths[1],
-        w2 = widths[2],
-        w3 = widths[3],
-        w4 = widths[4]
-    ));
-
-    out.push_str(&format!(
-        "{}  {}  {}  {}  {}\n",
-        "-".repeat(widths[0]),
-        "-".repeat(widths[1]),
-        "-".repeat(widths[2]),
-        "-".repeat(widths[3]),
-        "-".repeat(widths[4])
-    ));
-
+        "-".repeat(w[0]),
+        "-".repeat(w[1]),
+        "-".repeat(w[2]),
+        "-".repeat(w[3]),
+        "-".repeat(w[4]),
+        w0 = w[0],
+        w1 = w[1],
+        w2 = w[2],
+        w3 = w[3],
+        w4 = w[4]
+    );
     for row in rows {
         out.push_str(&format!(
             "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}\n",
@@ -72,19 +83,14 @@ pub fn render_peers_human(reply: &PeersReply) -> String {
             row[2],
             row[3],
             row[4],
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3],
-            w4 = widths[4]
+            w0 = w[0],
+            w1 = w[1],
+            w2 = w[2],
+            w3 = w[3],
+            w4 = w[4]
         ));
     }
-
-    let mut rendered = out.trim_end().to_string();
-    if reply.truncated {
-        rendered.push_str("\n\nNote: reply truncated; some peers or peer details were omitted.");
-    }
-    rendered
+    out.trim_end().to_string()
 }
 
 pub fn render_status_human(reply: &StatusReply) -> String {

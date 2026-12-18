@@ -221,6 +221,23 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+async fn run_send_json<T: serde::de::DeserializeOwned>(
+    paths: &AxonPaths,
+    command: &IpcCommand,
+    ok_exit_code: fn(&T) -> ExitCode,
+) -> Result<ExitCode> {
+    match send_typed::<T>(paths, command).await? {
+        DaemonOutcome::Ok { raw, data } => {
+            print_json_value(&raw)?;
+            Ok(ok_exit_code(&data))
+        }
+        DaemonOutcome::Err { raw, exit_code } => {
+            print_json_value(&raw)?;
+            Ok(exit_code)
+        }
+    }
+}
+
 async fn run_request(
     paths: &AxonPaths,
     agent_id: &str,
@@ -235,16 +252,7 @@ async fn run_request(
         ref_id: None,
         req_id: None,
     };
-    match send_typed::<SendRequestReply>(paths, &command).await? {
-        DaemonOutcome::Ok { raw, data } => {
-            print_json_value(&raw)?;
-            Ok(data.exit_code())
-        }
-        DaemonOutcome::Err { raw, exit_code } => {
-            print_json_value(&raw)?;
-            Ok(exit_code)
-        }
-    }
+    run_send_json::<SendRequestReply>(paths, &command, SendRequestReply::exit_code).await
 }
 
 async fn run_notify(paths: &AxonPaths, agent_id: &str, json: bool, data: &str) -> Result<ExitCode> {
@@ -257,16 +265,7 @@ async fn run_notify(paths: &AxonPaths, agent_id: &str, json: bool, data: &str) -
         ref_id: None,
         req_id: None,
     };
-    match send_typed::<SendMessageReply>(paths, &command).await? {
-        DaemonOutcome::Ok { raw, .. } => {
-            print_json_value(&raw)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        DaemonOutcome::Err { raw, exit_code } => {
-            print_json_value(&raw)?;
-            Ok(exit_code)
-        }
-    }
+    run_send_json::<SendMessageReply>(paths, &command, |_| ExitCode::SUCCESS).await
 }
 
 async fn run_renderable_ipc<T: serde::de::DeserializeOwned>(
