@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,8 +12,10 @@ use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::debug;
+use x509_parser::oid_registry::OID_SIG_ED25519;
 use x509_parser::prelude::*;
+use zeroize::Zeroizing;
 
 use crate::identity::QuicCertificate;
 use crate::message::{AgentId, Envelope};
@@ -62,10 +64,10 @@ pub(crate) fn build_endpoint(
     ensure_crypto_provider();
 
     let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
-    let private_key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
+    let server_key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
 
     let (pair_request_tx, _) = broadcast::channel(512);
-    let pair_request_seen = Arc::new(Mutex::new(HashMap::new()));
+    let pair_request_seen = Arc::new(Mutex::new(PairRequestLimiter::default()));
 
     let subject_dn = extract_subject_dn_from_cert_der(&cert.cert_der)
         .context("failed to extract certificate subject for mTLS")?;
@@ -78,7 +80,7 @@ pub(crate) fn build_endpoint(
 
     let mut rustls_server = rustls::ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(mtls_verifier))
-        .with_single_cert(cert_chain.clone(), private_key.clone_key().into())
+        .with_single_cert(cert_chain.clone(), server_key.into())
         .context("failed to build rustls server config")?;
     rustls_server.alpn_protocols = vec![b"axon/1".to_vec()];
     rustls_server.max_early_data_size = 0;
@@ -102,6 +104,10 @@ pub(crate) fn build_endpoint(
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
+    // Construct the client key DER only after UDP bind succeeds so an
+    // EADDRINUSE bind failure never drops an unconsumed key buffer.
+    let client_key_buf = Zeroizing::new(cert.key_der.as_slice().to_vec());
+    let client_key = PrivatePkcs8KeyDer::from(client_key_buf.as_slice().to_vec());
     let mut rustls_client = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
@@ -109,7 +115,7 @@ pub(crate) fn build_endpoint(
             pair_request_tx: pair_request_tx.clone(),
             pair_request_seen,
         }))
-        .with_client_auth_cert(cert_chain, private_key.into())
+        .with_client_auth_cert(cert_chain, client_key.into())
         .context("failed to configure client mTLS certificate")?;
     rustls_client.alpn_protocols = vec![b"axon/1".to_vec()];
     rustls_client.enable_early_data = false;
@@ -132,7 +138,7 @@ pub(crate) fn build_endpoint(
 struct PeerCertVerifier {
     expected_pubkeys: PinningSnapshotHandle,
     pair_request_tx: broadcast::Sender<PairRequest>,
-    pair_request_seen: Arc<Mutex<HashMap<String, Instant>>>,
+    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
 }
 
 #[derive(Debug)]
@@ -140,35 +146,66 @@ struct PeerClientCertVerifier {
     expected_pubkeys: PinningSnapshotHandle,
     roots: Vec<DistinguishedName>,
     pair_request_tx: broadcast::Sender<PairRequest>,
-    pair_request_seen: Arc<Mutex<HashMap<String, Instant>>>,
+    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
 }
 
 const PAIR_REQUEST_LOG_WINDOW: Duration = Duration::from_secs(30);
+/// Hard cap on tracked unknown peer IDs for pairing-hint rate limiting.
+/// Evicts oldest in O(1) so unauthenticated floods cannot grow memory or
+/// drive O(N^2) scans inside synchronous TLS verifier callbacks.
+const MAX_PAIR_REQUEST_SEEN: usize = 256;
+
+#[derive(Debug, Default)]
+struct PairRequestLimiter {
+    entries: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl PairRequestLimiter {
+    fn admit(&mut self, agent_id: &str, now: Instant) -> bool {
+        // Insertion timestamps are monotonically non-decreasing, so popping
+        // expired entries from the front is amortized O(1).
+        while let Some(oldest) = self.order.front() {
+            let expired = self
+                .entries
+                .get(oldest)
+                .is_none_or(|last| now.duration_since(*last) >= PAIR_REQUEST_LOG_WINDOW);
+            if expired {
+                let evicted = self.order.pop_front().expect("checked front");
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        if self.entries.contains_key(agent_id) {
+            return false;
+        }
+        while self.entries.len() >= MAX_PAIR_REQUEST_SEEN {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(agent_id.to_string(), now);
+        self.order.push_back(agent_id.to_string());
+        true
+    }
+}
 
 fn maybe_emit_pair_request(
     tx: &broadcast::Sender<PairRequest>,
-    seen: &Mutex<HashMap<String, Instant>>,
+    seen: &Mutex<PairRequestLimiter>,
     agent_id: &str,
     pubkey: &str,
     addr: Option<String>,
 ) {
-    let now = Instant::now();
     let should_emit = match seen.lock() {
-        Ok(mut guard) => {
-            guard.retain(|_, last| now.duration_since(*last) < PAIR_REQUEST_LOG_WINDOW);
-            match guard.get(agent_id) {
-                Some(_) => false,
-                None => {
-                    guard.insert(agent_id.to_string(), now);
-                    true
-                }
-            }
-        }
-        Err(_) => true,
+        Ok(mut limiter) => limiter.admit(agent_id, Instant::now()),
+        Err(_) => false,
     };
 
     if should_emit {
-        warn!(
+        debug!(
             agent_id = %agent_id,
             "rejected unknown peer during TLS verification; emitting pair_request event"
         );
@@ -209,13 +246,16 @@ impl ServerCertVerifier for PeerCertVerifier {
             ));
         }
 
-        // std::sync required: rustls verifier callbacks are synchronous
-        let expected = self
-            .expected_pubkeys
-            .read()
-            .map_err(|_| rustls::Error::General("expected peer table lock poisoned".to_string()))?;
-        if let Some(expected_pubkey_b64) = expected.get(&expected_agent_id) {
-            if cert_key_b64 != *expected_pubkey_b64 {
+        // Release the pinning snapshot read lock immediately after lookup so
+        // rate-limiting and broadcast never block enrollment/revocation writes.
+        let expected_pubkey = {
+            let expected = self.expected_pubkeys.read().map_err(|_| {
+                rustls::Error::General("expected peer table lock poisoned".to_string())
+            })?;
+            expected.get(&expected_agent_id).cloned()
+        };
+        if let Some(expected_pubkey_b64) = expected_pubkey {
+            if cert_key_b64 != expected_pubkey_b64 {
                 return Err(rustls::Error::General(
                     "server cert public key mismatch against enrolled pin".to_string(),
                 ));
@@ -252,6 +292,11 @@ impl ServerCertVerifier for PeerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme != rustls::SignatureScheme::ED25519 {
+            return Err(rustls::Error::General(
+                "only Ed25519 TLS 1.3 signatures are accepted".to_string(),
+            ));
+        }
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
@@ -261,9 +306,7 @@ impl ServerCertVerifier for PeerCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![rustls::SignatureScheme::ED25519]
     }
 }
 
@@ -289,13 +332,15 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         let cert_pubkey_b64 = STANDARD.encode(cert_key);
         let agent_id = derive_agent_id_from_pubkey_bytes(&cert_key);
 
-        // std::sync required: rustls verifier callbacks are synchronous
-        let expected = self
-            .expected_pubkeys
-            .read()
-            .map_err(|_| rustls::Error::General("expected peer table lock poisoned".to_string()))?;
-        if let Some(expected_pubkey_b64) = expected.get(&agent_id) {
-            if &cert_pubkey_b64 != expected_pubkey_b64 {
+        // Release the pinning snapshot read lock before emitting hints.
+        let expected_pubkey = {
+            let expected = self.expected_pubkeys.read().map_err(|_| {
+                rustls::Error::General("expected peer table lock poisoned".to_string())
+            })?;
+            expected.get(&agent_id).cloned()
+        };
+        if let Some(expected_pubkey_b64) = expected_pubkey {
+            if cert_pubkey_b64 != expected_pubkey_b64 {
                 return Err(rustls::Error::General(
                     "client cert public key does not match enrolled pin".to_string(),
                 ));
@@ -332,6 +377,11 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme != rustls::SignatureScheme::ED25519 {
+            return Err(rustls::Error::General(
+                "only Ed25519 TLS 1.3 signatures are accepted".to_string(),
+            ));
+        }
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
@@ -341,9 +391,7 @@ impl ClientCertVerifier for PeerClientCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![rustls::SignatureScheme::ED25519]
     }
 }
 
@@ -352,10 +400,24 @@ impl ClientCertVerifier for PeerClientCertVerifier {
 // ---------------------------------------------------------------------------
 
 pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<[u8; 32]> {
-    let (_remaining, cert) = parse_x509_certificate(cert_der)
+    let (remaining, cert) = parse_x509_certificate(cert_der)
         .map_err(|err| anyhow!("failed to parse certificate DER: {err}"))?;
+    if !remaining.is_empty() {
+        return Err(anyhow!(
+            "certificate DER contains {} unexpected trailing byte(s)",
+            remaining.len()
+        ));
+    }
 
-    let key = cert.public_key().subject_public_key.data.as_ref();
+    let spki = cert.public_key();
+    if spki.algorithm.algorithm != OID_SIG_ED25519 {
+        return Err(anyhow!(
+            "unsupported certificate public-key algorithm {}; expected Ed25519 ({OID_SIG_ED25519})",
+            spki.algorithm.algorithm
+        ));
+    }
+
+    let key = spki.subject_public_key.data.as_ref();
     if key.len() != 32 {
         return Err(anyhow!(
             "unexpected public key length {}; expected 32 bytes Ed25519",

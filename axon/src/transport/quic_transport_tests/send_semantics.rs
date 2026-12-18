@@ -111,9 +111,10 @@ async fn uni_failure_before_any_write_is_classified_pre_send() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let envelope = Envelope::new(agent_a, agent_b, MessageKind::Message, json!({}));
+    let wire_bytes = envelope.wire_encode().unwrap();
     let err = crate::transport::connection::send_unidirectional(
         &connection,
-        envelope,
+        &wire_bytes,
         std::time::Instant::now() + Duration::from_secs(5),
     )
     .await
@@ -154,9 +155,10 @@ async fn in_flight_uni_open_timeout_is_classified_pre_send() {
     }
 
     let envelope = Envelope::new(agent_a, agent_b, MessageKind::Message, json!({}));
+    let wire_bytes = envelope.wire_encode().unwrap();
     let err = crate::transport::connection::send_unidirectional(
         &connection,
-        envelope,
+        &wire_bytes,
         Instant::now() + Duration::from_millis(300),
     )
     .await
@@ -428,4 +430,52 @@ async fn close_peer_cancels_in_flight_dial_tokens() {
     // A subsequent dial installs a fresh, uncancelled token.
     let fresh = pair.transport_a.dial_token(&agent_b).await;
     assert!(!fresh.is_cancelled());
+}
+
+#[tokio::test]
+async fn oversized_send_fails_locally_without_retiring_healthy_connection() {
+    let pair = make_transport_pair().await;
+    let agent_a = AgentId::parse(pair.id_a.agent_id()).unwrap();
+    let agent_b = AgentId::parse(pair.id_b.agent_id()).unwrap();
+
+    // Establish a healthy slot and capture its ConnectionId.
+    let small = Envelope::new(
+        agent_a.clone(),
+        agent_b.clone(),
+        MessageKind::Message,
+        json!({"ok": true}),
+    );
+    pair.transport_a
+        .send_to(&agent_b, small, Duration::from_secs(5))
+        .await
+        .expect("initial send");
+    let before_id = pair
+        .transport_a
+        .connection_id(&agent_b)
+        .await
+        .expect("healthy slot");
+
+    // Sending an envelope exceeding MAX_MESSAGE_SIZE must fail locally before
+    // touching the connection registry — leaving the healthy slot intact.
+    let huge = Envelope::new(
+        agent_a,
+        agent_b.clone(),
+        MessageKind::Message,
+        json!({"pad": "x".repeat(70_000)}),
+    );
+    let err = pair
+        .transport_a
+        .send_to(&agent_b, huge, Duration::from_secs(5))
+        .await
+        .expect_err("oversized envelope must fail locally");
+    assert!(
+        format!("{:#}", err.inner).contains("exceeds maximum"),
+        "unexpected error: {:#}",
+        err.inner
+    );
+    assert_eq!(
+        pair.transport_a.connection_id(&agent_b).await,
+        Some(before_id),
+        "local wire-encoding failure must not retire a healthy QUIC slot"
+    );
 }

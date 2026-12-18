@@ -146,13 +146,9 @@ pub(crate) fn remaining_budget_after_write(
 
 pub(crate) async fn send_unidirectional(
     connection: &quinn::Connection,
-    envelope: Envelope,
+    wire_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(), SendError> {
-    let bytes = envelope
-        .wire_encode()
-        .map_err(|err| SendError::pre_send(err.context("failed to serialize envelope for wire")))?;
-
     let mut stream = tokio::time::timeout(
         remaining_budget(deadline, "uni stream open")?,
         connection.open_uni(),
@@ -165,7 +161,7 @@ pub(crate) async fn send_unidirectional(
     // Past this point payload bytes may reach the peer: failures are ambiguous.
     tokio::time::timeout(
         remaining_budget(deadline, "uni frame write")?,
-        write_framed(&mut stream, &bytes),
+        write_framed(&mut stream, wire_bytes),
     )
     .await
     .map_err(|_| SendError::timeout(anyhow!("uni frame write exceeded send budget")))?
@@ -179,14 +175,11 @@ pub(crate) async fn send_unidirectional(
 pub(crate) async fn send_request(
     connection: &quinn::Connection,
     peer_id: &AgentId,
-    envelope: Envelope,
+    request_id: Uuid,
+    wire_bytes: &[u8],
     local_agent_id: &AgentId,
     deadline: Instant,
 ) -> Result<Envelope, SendError> {
-    let bytes = envelope
-        .wire_encode()
-        .map_err(|err| SendError::pre_send(err.context("failed to serialize request for wire")))?;
-
     let (mut send, mut recv) = tokio::time::timeout(
         remaining_budget(deadline, "bidi stream open")?,
         connection.open_bi(),
@@ -200,7 +193,7 @@ pub(crate) async fn send_request(
     // is ambiguous because partial/complete bytes may already have reached the peer.
     tokio::time::timeout(
         remaining_budget(deadline, "request frame write")?,
-        write_framed(&mut send, &bytes),
+        write_framed(&mut send, wire_bytes),
     )
     .await
     .map_err(|_| SendError::timeout(anyhow!("request frame write exceeded send budget")))?
@@ -225,7 +218,7 @@ pub(crate) async fn send_request(
     response
         .validate()
         .map_err(|err| SendError::ambiguous(err.context("response envelope failed validation")))?;
-    validate_bidi_response(&response, envelope.id).map_err(SendError::ambiguous)?;
+    validate_bidi_response(&response, request_id).map_err(SendError::ambiguous)?;
     overwrite_authenticated_identity(&mut response, peer_id, local_agent_id);
     Ok(response)
 }

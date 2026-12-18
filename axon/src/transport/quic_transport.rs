@@ -265,6 +265,10 @@ impl ConnectionManager {
     }
 
     pub async fn close_all(&self) {
+        self.cancel.cancel();
+        for (_, token) in self.dial_cancels.lock().await.drain() {
+            token.cancel();
+        }
         self.endpoint.close(0u32.into(), b"shutdown");
         self.registry.close_all().await;
         self.tasks.close();
@@ -350,12 +354,18 @@ impl ConnectionManager {
         envelope: Envelope,
         request_timeout: Duration,
     ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
+        // Encode ONCE before acquiring or retiring any connection slot: a local
+        // wire-size or serialization error must fail immediately without
+        // tearing down a healthy QUIC slot or triggering a pointless redial.
+        let wire_bytes = envelope.wire_encode().map_err(|err| {
+            SendError::pre_send(err.context("failed to serialize envelope for wire"))
+        })?;
         // Whole-exchange deadline enforced inside this call (never an outer
         // timeout that drops the future and skips retiring the failed slot).
         let deadline = Instant::now().checked_add(request_timeout).ok_or_else(|| {
             SendError::pre_send_timeout(anyhow!("request timeout exceeds the supported range"))
         })?;
-        match self.send_once(peer, envelope.clone(), deadline).await {
+        match self.send_once(peer, &envelope, &wire_bytes, deadline).await {
             Ok(outcome) => Ok(outcome),
             Err(first_error) => {
                 debug!(
@@ -369,7 +379,7 @@ impl ConnectionManager {
                 if Instant::now() >= deadline {
                     return Err(first_error);
                 }
-                self.send_once(peer, envelope, deadline).await
+                self.send_once(peer, &envelope, &wire_bytes, deadline).await
             }
         }
     }
@@ -377,16 +387,24 @@ impl ConnectionManager {
     async fn send_once(
         &self,
         peer: &AgentId,
-        envelope: Envelope,
+        envelope: &Envelope,
+        wire_bytes: &[u8],
         deadline: Instant,
     ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
         let (instance_id, connection) = self.connect_peer(peer, deadline).await?;
         let result = if envelope.kind.expects_response() {
-            send_request(&connection, peer, envelope, &self.local_agent_id, deadline)
-                .await
-                .map(Some)
+            send_request(
+                &connection,
+                peer,
+                envelope.id,
+                wire_bytes,
+                &self.local_agent_id,
+                deadline,
+            )
+            .await
+            .map(Some)
         } else {
-            send_unidirectional(&connection, envelope, deadline)
+            send_unidirectional(&connection, wire_bytes, deadline)
                 .await
                 .map(|()| None)
         };
@@ -401,7 +419,8 @@ impl ConnectionManager {
     }
 
     pub async fn ensure_connection(&self, peer: &DialPeer) -> Result<quinn::Connection> {
-        self.dial(peer, Instant::now() + DIAL_TIMEOUT)
+        let dial_cancel = self.dial_token(&peer.agent_id).await;
+        self.dial(peer, Instant::now() + DIAL_TIMEOUT, dial_cancel)
             .await
             .map(|(_, connection)| connection)
             .map_err(|err| err.inner)
@@ -428,7 +447,6 @@ impl ConnectionManager {
         if let Some(existing) = self.registry.live_slot_with_id(peer).await {
             return Ok(existing);
         }
-        let dial_cancel = self.dial_token(peer).await;
         let targets = tokio::time::timeout(
             remaining_budget(deadline, "peer lookup")?,
             self.directory.dial_targets(peer),
@@ -437,6 +455,12 @@ impl ConnectionManager {
         .map_err(|_| {
             SendError::pre_send_timeout(anyhow!("peer lookup for {peer} exceeded send budget"))
         })?;
+        if targets.is_empty() {
+            return Err(SendError::pre_send(anyhow!(
+                "peer {peer} has no usable dial target"
+            )));
+        }
+        let dial_cancel = self.dial_token(peer).await;
 
         let mut configured = Vec::new();
         let mut observed = Vec::new();
@@ -502,6 +526,7 @@ impl ConnectionManager {
                         addr: *addr,
                     },
                     endpoint_deadline,
+                    dial_cancel.clone(),
                 )
                 .await
             {
@@ -518,12 +543,12 @@ impl ConnectionManager {
         &self,
         peer: &DialPeer,
         deadline: Instant,
+        dial_cancel: CancellationToken,
     ) -> Result<(ConnectionId, quinn::Connection), SendError> {
         if let Some(existing) = self.registry.live_slot_with_id(&peer.agent_id).await {
             return Ok(existing);
         }
         let epoch_at_dial_start = self.enrollment_epochs.peer_epoch(&peer.agent_id);
-        let dial_cancel = self.dial_token(&peer.agent_id).await;
         let peer_lock = {
             let mut locks = self.connecting_locks.lock().await;
             locks
@@ -687,9 +712,21 @@ impl ConnectionManager {
     ) {
         let manager = self.clone();
         self.tasks.spawn(async move {
+            // Bound pre-authentication handshakes to DIAL_TIMEOUT so an
+            // unauthenticated peer trickling Handshake PINGs cannot hold
+            // `handshake_semaphore` permits indefinitely.
             let handshake = tokio::select! {
                 _ = manager.cancel.cancelled() => return,
-                result = with_handshake_remote_addr(remote_addr, incoming.into_future()) => result,
+                result = tokio::time::timeout(
+                    DIAL_TIMEOUT,
+                    with_handshake_remote_addr(remote_addr, incoming.into_future()),
+                ) => match result {
+                    Ok(res) => res,
+                    Err(_) => {
+                        warn!(%remote_addr, "inbound QUIC handshake timed out before authentication");
+                        return;
+                    }
+                },
             };
             drop(permit);
             match handshake {

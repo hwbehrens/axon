@@ -43,6 +43,7 @@ struct RegistryState {
     slots: HashMap<AgentId, ConnectionSlot>,
     generations: HashMap<AgentId, u64>,
     next_instance_id: u64,
+    closed: bool,
 }
 
 impl RegistryState {
@@ -173,7 +174,7 @@ impl ConnectionRegistry {
         cross_dial_window: Duration,
     ) -> Admission {
         let mut state = self.state.write().await;
-        if !gate() {
+        if state.closed || !gate() {
             drop(state);
             connection.close(0u32.into(), b"peer not admitted");
             return Admission::Rejected;
@@ -294,14 +295,24 @@ impl ConnectionRegistry {
 
     pub(crate) async fn close_all(&self) {
         let mut state = self.state.write().await;
+        state.closed = true;
         for slot in state.slots.values() {
             slot.connection.close(0u32.into(), b"shutdown");
         }
         state.slots.clear();
+        for generation in state.generations.values_mut() {
+            *generation += 1;
+        }
     }
 
     pub(crate) async fn count(&self) -> usize {
-        self.state.read().await.slots.len()
+        self.state
+            .read()
+            .await
+            .slots
+            .values()
+            .filter(|slot| slot.connection.close_reason().is_none())
+            .count()
     }
 }
 

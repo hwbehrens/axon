@@ -69,6 +69,12 @@ async fn send(
     envelope
         .validate()
         .map_err(|err| CommandFailure::new(IpcErrorCode::InvalidCommand, err.to_string()))?;
+    // Enforce the QUIC wire size limit locally before touching transport so an
+    // oversized payload (e.g. expanded JSON floats) fails with
+    // `message_too_large` without dialing or tearing down a healthy slot.
+    envelope
+        .wire_encode()
+        .map_err(|err| CommandFailure::new(IpcErrorCode::MessageTooLarge, err.to_string()))?;
     let msg_id = envelope.id;
 
     // No outer `tokio::time::timeout` here: dropping the send future on a

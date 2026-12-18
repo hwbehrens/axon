@@ -257,3 +257,33 @@ async fn aged_healthy_incumbent_rejects_late_preferred_direction_candidate() {
     let current = registry.live_slot(&peer).await.expect("incumbent survives");
     assert_eq!(current.stable_id(), incumbent_conn.stable_id());
 }
+
+#[tokio::test]
+async fn closed_registry_rejects_racing_admissions_and_count_excludes_closed_slots() {
+    let (owner, peer_node) = owner_and_peer().await;
+    let peer = AgentId::parse(peer_node.identity.agent_id()).unwrap();
+    let registry = ConnectionRegistry::new(AgentId::parse(owner.identity.agent_id()).unwrap());
+
+    let (_out1, conn1) = handshake_into(&owner, &peer_node).await;
+    assert!(matches!(
+        registry
+            .admit_gated(peer.clone(), conn1.clone(), Direction::Inbound, gate_ok)
+            .await,
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(registry.count().await, 1);
+
+    // Closing the connection must immediately drop it from count() even before
+    // live_slot() reaps it.
+    conn1.close(0u32.into(), b"peer gone");
+    assert_eq!(registry.count().await, 0);
+
+    // Once close_all() runs, no racing handshake may install a new slot.
+    registry.close_all().await;
+    let (_out2, conn2) = handshake_into(&owner, &peer_node).await;
+    let racing = registry
+        .admit_gated(peer.clone(), conn2.clone(), Direction::Outbound, gate_ok)
+        .await;
+    assert!(matches!(racing, Admission::Rejected));
+    assert!(registry.live_slot(&peer).await.is_none());
+}
