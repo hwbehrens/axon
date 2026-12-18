@@ -223,6 +223,88 @@ fn empty_service_flood_cannot_evict_live_peers() {
 }
 
 #[test]
+fn budget_saturated_agent_flood_cannot_evict_live_peers() {
+    let (local, _) = identity(19);
+    let (victim, victim_key) = identity(20);
+    let (attacker, attacker_key) = identity(21);
+
+    let mut tracker = ServiceTracker::new();
+    let victim_obs =
+        parse_resolved_service(&local, &service(&victim, &victim_key)).expect("victim");
+    let _ = tracker.observe_resolution("victim._axon._udp.local.".to_string(), victim_obs);
+
+    // Attacker fills its MAX_OBSERVATIONS_PER_PEER (16) budget across 16 services.
+    for i in 0..MAX_OBSERVATIONS_PER_PEER {
+        let info =
+            service_with_addresses(&attacker, &attacker_key, &format!("192.168.10.{}", 10 + i));
+        let obs = parse_resolved_service(&local, &info).expect("attacker obs");
+        let _ = tracker.observe_resolution(format!("atk-base-{i}._axon._udp.local."), obs);
+    }
+
+    // Attacker now floods > MAX_TRACKED_SERVICES unique service names for the
+    // same saturated keypair: every extra observation is budget-dropped, so
+    // ZERO placeholders are stored and the legitimate victim is never evicted.
+    for i in 0..(MAX_TRACKED_SERVICES + 64) {
+        let info = service_with_addresses(
+            &attacker,
+            &attacker_key,
+            &format!("192.168.20.{}", 1 + (i % 250)),
+        );
+        let obs = parse_resolved_service(&local, &info).expect("attacker flood obs");
+        let events = tracker.observe_resolution(format!("atk-flood-{i}._axon._udp.local."), obs);
+        assert!(
+            events.is_empty(),
+            "budget-saturated flood must never emit Lost/Observed events"
+        );
+    }
+
+    assert!(
+        tracker
+            .observations_by_service
+            .contains_key("victim._axon._udp.local."),
+        "legitimate live peer must survive budget-saturated attacker flood"
+    );
+    assert_eq!(
+        tracker.observations_by_service.len(),
+        1 + MAX_OBSERVATIONS_PER_PEER
+    );
+}
+
+#[test]
+fn port_zero_and_non_unicast_addresses_are_rejected() {
+    let (local, _) = identity(31);
+    let (remote, public_key) = identity(32);
+    let properties = [
+        ("agent_id", remote.as_str()),
+        ("pubkey", public_key.as_str()),
+    ];
+    let port_zero = ServiceInfo::new(
+        SERVICE_TYPE,
+        "zero-port",
+        "zero-port.local.",
+        "192.168.1.50",
+        0,
+        &properties[..],
+    )
+    .expect("service info");
+    assert!(
+        parse_resolved_service(&local, &port_zero)
+            .expect("parses cleanly")
+            .is_empty(),
+        "mDNS SRV port 0 must yield no observations"
+    );
+
+    let bad_ips = service_with_addresses(
+        &remote,
+        &public_key,
+        "0.0.0.0,224.0.0.251,255.255.255.255,::,ff02::fb,192.168.1.55",
+    );
+    let obs = parse_resolved_service(&local, &bad_ips).expect("filters non-unicast");
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].endpoint.unwrap().ip().to_string(), "192.168.1.55");
+}
+
+#[test]
 fn removal_compacts_stale_queue_entries() {
     let (local, _) = identity(17);
     let (remote, public_key) = identity(18);

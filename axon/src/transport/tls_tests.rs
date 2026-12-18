@@ -4,7 +4,6 @@ use crate::identity::Identity;
 use rustls::SignatureScheme;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tempfile::tempdir;
@@ -114,20 +113,27 @@ fn cert_pubkey_extraction_rejects_trailing_bytes_and_non_ed25519_spki() {
 }
 
 #[test]
-fn pair_request_limiter_caps_entries_and_evicts_oldest() {
+fn pair_request_limiter_caps_entries_and_blocks_key_rotation_floods() {
     let mut limiter = PairRequestLimiter::default();
     let t0 = Instant::now();
-    for i in 0..(MAX_PAIR_REQUEST_SEEN + 64) {
+    for i in 0..MAX_PAIR_REQUEST_SEEN {
         let id = format!("ed25519.{i:032x}");
         assert!(limiter.admit(&id, t0));
     }
     assert_eq!(limiter.entries.len(), MAX_PAIR_REQUEST_SEEN);
-    assert_eq!(limiter.order.len(), MAX_PAIR_REQUEST_SEEN);
-    // Most recently inserted ID is still suppressed inside the window.
-    let newest = format!("ed25519.{:032x}", MAX_PAIR_REQUEST_SEEN + 63);
-    assert!(!limiter.admit(&newest, t0 + Duration::from_secs(1)));
-    // Expired entries clear after PAIR_REQUEST_LOG_WINDOW.
-    assert!(limiter.admit(&newest, t0 + PAIR_REQUEST_LOG_WINDOW));
+    // Additional rotating keys inside the 30s window must fail closed (rate-
+    // limited) instead of evicting unexpired entries and bypassing the window.
+    for i in MAX_PAIR_REQUEST_SEEN..(MAX_PAIR_REQUEST_SEEN + 64) {
+        let id = format!("ed25519.{i:032x}");
+        assert!(
+            !limiter.admit(&id, t0 + Duration::from_secs(1)),
+            "key-rotation flood inside window must be rate-limited"
+        );
+    }
+    assert_eq!(limiter.entries.len(), MAX_PAIR_REQUEST_SEEN);
+    // Once PAIR_REQUEST_LOG_WINDOW expires, entries clear and new peers admit again.
+    let after = format!("ed25519.{:032x}", MAX_PAIR_REQUEST_SEEN + 99);
+    assert!(limiter.admit(&after, t0 + PAIR_REQUEST_LOG_WINDOW));
     assert_eq!(limiter.entries.len(), 1);
 }
 
@@ -351,8 +357,8 @@ fn unknown_peer_pair_request_is_rate_limited() {
     assert!(pair_request_rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn unknown_peer_pair_request_includes_remote_addr_from_handshake_context() {
+#[test]
+fn unknown_peer_pair_request_emits_none_addr() {
     ensure_crypto_provider();
     let dir = tempdir().expect("tempdir");
     let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
@@ -369,19 +375,15 @@ async fn unknown_peer_pair_request_includes_remote_addr_from_handshake_context()
         pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
 
-    let remote_addr: SocketAddr = "127.0.0.1:7444".parse().unwrap();
-    let _ = with_handshake_remote_addr(remote_addr, async {
-        verifier.verify_server_cert(
-            &cert_der,
-            &[],
-            &server_name,
-            &[],
-            rustls::pki_types::UnixTime::now(),
-        )
-    })
-    .await;
+    let _ = verifier.verify_server_cert(
+        &cert_der,
+        &[],
+        &server_name,
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    );
 
     let first = pair_request_rx.try_recv().expect("first pair_request");
     assert_eq!(first.agent_id, agent_id_string);
-    assert_eq!(first.addr.as_deref(), Some("127.0.0.1:7444"));
+    assert_eq!(first.addr, None);
 }

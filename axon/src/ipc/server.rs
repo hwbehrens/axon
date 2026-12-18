@@ -463,14 +463,23 @@ impl IpcServer {
                 tracing::debug!(client_id, peer_uid = ?peer_uid, "accepted IPC client connection");
 
                 let (out_tx, out_rx) = mpsc::channel::<Arc<str>>(max_client_queue);
-                let cancel = CancellationToken::new();
-                clients.lock().await.insert(
-                    client_id,
-                    ClientHandle {
-                        tx: out_tx.clone(),
-                        cancel: cancel.clone(),
-                    },
-                );
+                // Child of `server_cancel` so shutdown cancels this client even
+                // if `shutdown()` races client insertion.
+                let cancel = server_cancel.child_token();
+                {
+                    let mut guard = clients.lock().await;
+                    if server_cancel.is_cancelled() {
+                        drop(socket);
+                        break;
+                    }
+                    guard.insert(
+                        client_id,
+                        ClientHandle {
+                            tx: out_tx.clone(),
+                            cancel: cancel.clone(),
+                        },
+                    );
+                }
 
                 let clients_for_remove = clients.clone();
                 let cmd_tx_for_client = cmd_tx.clone();

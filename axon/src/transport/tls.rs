@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,7 +14,6 @@ use tokio::sync::broadcast;
 use tracing::debug;
 use x509_parser::oid_registry::OID_SIG_ED25519;
 use x509_parser::prelude::*;
-use zeroize::Zeroizing;
 
 use crate::identity::QuicCertificate;
 use crate::message::{AgentId, Envelope};
@@ -23,9 +21,6 @@ use crate::peer_directory::PinningSnapshotHandle;
 use crate::transport::PairRequest;
 
 static CRYPTO_PROVIDER: OnceLock<()> = OnceLock::new();
-tokio::task_local! {
-    static HANDSHAKE_REMOTE_ADDR: SocketAddr;
-}
 
 fn ensure_crypto_provider() {
     CRYPTO_PROVIDER.get_or_init(|| {
@@ -37,17 +32,6 @@ fn ensure_crypto_provider() {
 
 fn canonicalize_agent_id(input: &str) -> Option<String> {
     AgentId::parse(input).ok().map(|id| id.to_string())
-}
-
-pub(crate) async fn with_handshake_remote_addr<F, T>(addr: SocketAddr, fut: F) -> T
-where
-    F: Future<Output = T>,
-{
-    HANDSHAKE_REMOTE_ADDR.scope(addr, fut).await
-}
-
-fn current_handshake_remote_addr() -> Option<SocketAddr> {
-    HANDSHAKE_REMOTE_ADDR.try_with(|addr| *addr).ok()
 }
 
 pub(crate) fn build_endpoint(
@@ -64,7 +48,6 @@ pub(crate) fn build_endpoint(
     ensure_crypto_provider();
 
     let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
-    let server_key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
 
     let (pair_request_tx, _) = broadcast::channel(512);
     let pair_request_seen = Arc::new(Mutex::new(PairRequestLimiter::default()));
@@ -78,9 +61,14 @@ pub(crate) fn build_endpoint(
         pair_request_seen: pair_request_seen.clone(),
     };
 
+    // Construct each PrivatePkcs8KeyDer right when consumed by rustls so
+    // earlier errors cannot drop an unconsumed DER copy.
     let mut rustls_server = rustls::ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(mtls_verifier))
-        .with_single_cert(cert_chain.clone(), server_key.into())
+        .with_single_cert(
+            cert_chain.clone(),
+            PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec()).into(),
+        )
         .context("failed to build rustls server config")?;
     rustls_server.alpn_protocols = vec![b"axon/1".to_vec()];
     rustls_server.max_early_data_size = 0;
@@ -104,10 +92,6 @@ pub(crate) fn build_endpoint(
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
-    // Construct the client key DER only after UDP bind succeeds so an
-    // EADDRINUSE bind failure never drops an unconsumed key buffer.
-    let client_key_buf = Zeroizing::new(cert.key_der.as_slice().to_vec());
-    let client_key = PrivatePkcs8KeyDer::from(client_key_buf.as_slice().to_vec());
     let mut rustls_client = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
@@ -115,7 +99,10 @@ pub(crate) fn build_endpoint(
             pair_request_tx: pair_request_tx.clone(),
             pair_request_seen,
         }))
-        .with_client_auth_cert(cert_chain, client_key.into())
+        .with_client_auth_cert(
+            cert_chain,
+            PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec()).into(),
+        )
         .context("failed to configure client mTLS certificate")?;
     rustls_client.alpn_protocols = vec![b"axon/1".to_vec()];
     rustls_client.enable_early_data = false;
@@ -180,11 +167,11 @@ impl PairRequestLimiter {
         if self.entries.contains_key(agent_id) {
             return false;
         }
-        while self.entries.len() >= MAX_PAIR_REQUEST_SEEN {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
+        // Fail closed when every slot is still unexpired: an attacker rotating
+        // >= MAX_PAIR_REQUEST_SEEN synthetic certs inside the 30s window must
+        // not evict unexpired entries to bypass pairing-hint rate limiting.
+        if self.entries.len() >= MAX_PAIR_REQUEST_SEEN {
+            return false;
         }
         self.entries.insert(agent_id.to_string(), now);
         self.order.push_back(agent_id.to_string());
@@ -197,7 +184,6 @@ fn maybe_emit_pair_request(
     seen: &Mutex<PairRequestLimiter>,
     agent_id: &str,
     pubkey: &str,
-    addr: Option<String>,
 ) {
     let should_emit = match seen.lock() {
         Ok(mut limiter) => limiter.admit(agent_id, Instant::now()),
@@ -209,10 +195,12 @@ fn maybe_emit_pair_request(
             agent_id = %agent_id,
             "rejected unknown peer during TLS verification; emitting pair_request event"
         );
+        // Handshake-derived observations intentionally carry `addr: None`:
+        // inbound peer source ports are ephemeral UDP ports, not listen ports.
         let _ = tx.send(PairRequest {
             agent_id: agent_id.to_string(),
             pubkey: pubkey.to_string(),
-            addr,
+            addr: None,
         });
     }
 }
@@ -266,7 +254,6 @@ impl ServerCertVerifier for PeerCertVerifier {
                 &self.pair_request_seen,
                 &expected_agent_id,
                 &cert_key_b64,
-                current_handshake_remote_addr().map(|addr| addr.to_string()),
             );
             return Err(rustls::Error::General(format!(
                 "rejecting unknown server peer {expected_agent_id}: no enrolled public key. \
@@ -351,7 +338,6 @@ impl ClientCertVerifier for PeerClientCertVerifier {
                 &self.pair_request_seen,
                 &agent_id,
                 &cert_pubkey_b64,
-                current_handshake_remote_addr().map(|addr| addr.to_string()),
             );
             return Err(rustls::Error::General(format!(
                 "rejecting unknown client peer {agent_id}: no enrolled public key. \
@@ -414,6 +400,19 @@ pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<[u8; 32]>
         return Err(anyhow!(
             "unsupported certificate public-key algorithm {}; expected Ed25519 ({OID_SIG_ED25519})",
             spki.algorithm.algorithm
+        ));
+    }
+    // RFC 8410 §3: Ed25519 AlgorithmIdentifier parameters MUST be absent,
+    // and the BIT STRING must contain zero unused trailing bits.
+    if spki.algorithm.parameters.is_some() {
+        return Err(anyhow!(
+            "Ed25519 certificate SPKI must not carry algorithm parameters"
+        ));
+    }
+    if spki.subject_public_key.unused_bits != 0 {
+        return Err(anyhow!(
+            "Ed25519 certificate SPKI BIT STRING has {} unused bits; expected 0",
+            spki.subject_public_key.unused_bits
         ));
     }
 

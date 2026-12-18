@@ -230,6 +230,9 @@ impl PeerObservation {
         display_name: Option<Box<str>>,
         source: ObservationSource,
     ) -> Result<Self> {
+        if endpoint.is_some_and(|addr| addr.port() == 0) {
+            bail!("peer observation endpoint port must be non-zero");
+        }
         Ok(Self {
             id,
             identity: PeerIdentity::from_parts(agent_id, public_key)?,

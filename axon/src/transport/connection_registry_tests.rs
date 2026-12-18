@@ -5,7 +5,6 @@
 //! and the cross-dial replacement window can be exercised deterministically
 //! — including the aged-incumbent case via an explicit zero window.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tempfile::{TempDir, tempdir};
@@ -14,7 +13,7 @@ use super::*;
 use crate::config::AxonPaths;
 use crate::identity::Identity;
 use crate::peer_directory::{PeerDirectory, PeerIdentity, PeerStore};
-use crate::transport::tls::{build_endpoint, with_handshake_remote_addr};
+use crate::transport::tls::build_endpoint;
 
 fn gate_ok() -> bool {
     true
@@ -109,13 +108,10 @@ async fn handshake_into(
             owner.identity.agent_id(),
         )
         .expect("begin connect");
-    let remote_addr = connecting.remote_address();
-    let (outbound, inbound) =
-        tokio::join!(with_handshake_remote_addr(remote_addr, connecting), async {
-            let incoming = ep_owner.accept().await.expect("incoming");
-            let addr: SocketAddr = incoming.remote_address();
-            with_handshake_remote_addr(addr, incoming.into_future()).await
-        });
+    let (outbound, inbound) = tokio::join!(connecting, async {
+        let incoming = ep_owner.accept().await.expect("incoming");
+        incoming.into_future().await
+    });
     // Endpoints stay alive for as long as the returned connections are used.
     owner.keep_alive(vec![ep_owner]);
     dialer.keep_alive(vec![ep_dialer]);

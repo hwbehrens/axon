@@ -101,57 +101,19 @@ impl ServiceTracker {
         fullname: String,
         observations: Vec<PeerObservation>,
     ) -> Vec<DiscoveryEvent> {
-        // Self-advertisements, malformed records, and loopback/link-local-only
-        // records produce zero dialable observations. Remove any prior record
-        // instead of storing an empty placeholder so hostile empty-service
-        // floods consume zero tracking slots and can never evict live peers.
-        if observations.is_empty() {
-            return self.remove_service(&fullname);
-        }
-        let mut events = Vec::new();
-        // Whether this name is NEWLY tracked, computed BEFORE the insert:
-        // an empty previous set cannot play this role because a refresh of a
-        // known name whose stored set is empty (self/malformed/address-less
-        // services refresh periodically) also yields an empty previous set.
         let newly_tracked = !self.observations_by_service.contains_key(&fullname);
-        if newly_tracked && self.observations_by_service.len() >= MAX_TRACKED_SERVICES {
-            // Bound the tracking map independently of peer-directory limits:
-            // when a NEW name arrives at capacity, evict the OLDEST-INSERTED
-            // live service so an active peer is never evicted ahead of stale
-            // ones purely by hash-map ordering.
-            let evicted = loop {
-                match self.insertion_order.pop_front() {
-                    Some(name) if self.observations_by_service.contains_key(&name) => {
-                        break Some(name);
-                    }
-                    Some(_) => continue,
-                    None => break None,
-                }
-            };
-            if let Some(evicted) = evicted {
-                debug!(
-                    service = %sanitize_display_name(&evicted),
-                    capacity = MAX_TRACKED_SERVICES,
-                    "mDNS service tracking at capacity; evicting oldest"
-                );
-                let previous = self
-                    .observations_by_service
-                    .remove(&evicted)
-                    .unwrap_or_default();
-                self.unindex(&previous);
-                events.extend(previous.into_keys().map(DiscoveryEvent::Lost));
-            }
-        }
-
         let previous = self
             .observations_by_service
             .remove(&fullname)
             .unwrap_or_default();
-        // Unindex the previous set first: a service's own observations must
+        // Unindex the previous set first so a service's own observations do
         // not consume its Agent ID's budget while it refreshes.
         self.unindex(&previous);
         let previous_ids: BTreeSet<_> = previous.keys().cloned().collect();
 
+        // Filter against per-agent capacity BEFORE any oldest-service eviction:
+        // a service whose observations are empty or all budget-dropped must
+        // never evict a live peer or insert an empty placeholder entry.
         let mut kept = BTreeMap::new();
         let mut kept_ids = BTreeSet::new();
         let mut dropped = 0usize;
@@ -179,6 +141,39 @@ impl ServiceTracker {
                 cap = MAX_OBSERVATIONS_PER_PEER,
                 "mDNS observation budget reached; extra endpoints dropped"
             );
+        }
+
+        if kept.is_empty() {
+            if !newly_tracked {
+                self.insertion_order.retain(|name| name != &fullname);
+            }
+            return previous_ids.into_iter().map(DiscoveryEvent::Lost).collect();
+        }
+
+        let mut events = Vec::new();
+        if newly_tracked && self.observations_by_service.len() >= MAX_TRACKED_SERVICES {
+            let evicted = loop {
+                match self.insertion_order.pop_front() {
+                    Some(name) if self.observations_by_service.contains_key(&name) => {
+                        break Some(name);
+                    }
+                    Some(_) => continue,
+                    None => break None,
+                }
+            };
+            if let Some(evicted) = evicted {
+                debug!(
+                    service = %sanitize_display_name(&evicted),
+                    capacity = MAX_TRACKED_SERVICES,
+                    "mDNS service tracking at capacity; evicting oldest"
+                );
+                let evicted_obs = self
+                    .observations_by_service
+                    .remove(&evicted)
+                    .unwrap_or_default();
+                self.unindex(&evicted_obs);
+                events.extend(evicted_obs.into_keys().map(DiscoveryEvent::Lost));
+            }
         }
 
         events.extend(
@@ -376,6 +371,9 @@ fn parse_resolved_service(
     local_agent_id: &AgentId,
     info: &impl ResolvedRecord,
 ) -> Result<Vec<PeerObservation>> {
+    if info.port() == 0 {
+        return Ok(Vec::new());
+    }
     let Some(agent_id_raw) = info.property("agent_id") else {
         return Ok(Vec::new());
     };
@@ -425,8 +423,18 @@ fn parse_resolved_service(
 /// produces failed dial attempts and warnings.
 fn is_dialable_candidate(address: &IpAddr) -> bool {
     match address {
-        IpAddr::V4(address) => !address.is_loopback(),
-        IpAddr::V6(address) => !address.is_loopback() && !address.is_unicast_link_local(),
+        IpAddr::V4(address) => {
+            !address.is_loopback()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+        }
+        IpAddr::V6(address) => {
+            !address.is_loopback()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_unicast_link_local()
+        }
     }
 }
 

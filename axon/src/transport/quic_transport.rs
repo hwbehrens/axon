@@ -34,7 +34,7 @@ use super::connection::{
 use super::connection_registry::{Admission, ConnectionId, ConnectionRegistry, Direction};
 use super::epochs::{EnrollmentEpochs, EpochSnapshot};
 use super::reconnect::ReconnectBook;
-use super::tls::{build_endpoint, with_handshake_remote_addr};
+use super::tls::build_endpoint;
 
 pub type ResponseHandlerFn = Arc<
     dyn Fn(Arc<Envelope>) -> Pin<Box<dyn Future<Output = Option<Envelope>> + Send>> + Send + Sync,
@@ -431,11 +431,13 @@ impl ConnectionManager {
     // -----------------------------------------------------------------------
 
     async fn dial_token(&self, peer: &AgentId) -> CancellationToken {
+        // Child of `self.cancel` so `close_all()` cancels every dial token
+        // automatically, even one allocated concurrently during shutdown.
         self.dial_cancels
             .lock()
             .await
             .entry(peer.clone())
-            .or_default()
+            .or_insert_with(|| self.cancel.child_token())
             .clone()
     }
 
@@ -444,6 +446,11 @@ impl ConnectionManager {
         peer: &AgentId,
         deadline: Instant,
     ) -> Result<(ConnectionId, quinn::Connection), SendError> {
+        if self.cancel.is_cancelled() {
+            return Err(SendError::pre_send(anyhow!(
+                "connection manager is shutting down"
+            )));
+        }
         if let Some(existing) = self.registry.live_slot_with_id(peer).await {
             return Ok(existing);
         }
@@ -591,7 +598,6 @@ impl ConnectionManager {
             .connect(peer.addr, peer.agent_id.as_str())
             .with_context(|| format!("failed to begin QUIC connect to {}", peer.addr))
             .map_err(SendError::pre_send)?;
-        let remote_addr = connecting.remote_address();
         let connection = tokio::select! {
             _ = dial_cancel.cancelled() => {
                 return Err(SendError::pre_send(anyhow!(
@@ -604,7 +610,7 @@ impl ConnectionManager {
                     .map_err(|err| SendError::pre_send_timeout(
                         anyhow!("dial to {} failed: {err}", peer.agent_id)
                     ))?,
-                with_handshake_remote_addr(remote_addr, connecting),
+                connecting,
             ) => result
                 .map_err(|_| SendError::pre_send_timeout(anyhow!(
                     "QUIC handshake timed out with {}",
@@ -717,10 +723,7 @@ impl ConnectionManager {
             // `handshake_semaphore` permits indefinitely.
             let handshake = tokio::select! {
                 _ = manager.cancel.cancelled() => return,
-                result = tokio::time::timeout(
-                    DIAL_TIMEOUT,
-                    with_handshake_remote_addr(remote_addr, incoming.into_future()),
-                ) => match result {
+                result = tokio::time::timeout(DIAL_TIMEOUT, incoming.into_future()) => match result {
                     Ok(res) => res,
                     Err(_) => {
                         warn!(%remote_addr, "inbound QUIC handshake timed out before authentication");

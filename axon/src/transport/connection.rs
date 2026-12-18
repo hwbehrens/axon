@@ -436,7 +436,7 @@ async fn handle_authenticated_bidi(
                 "retryable": false,
             }),
         );
-        send_response(&mut send, &response).await;
+        send_response(&mut send, &response, ctx.inbound_read_timeout).await;
     } else if let MessageKind::Unknown(kind) = &request.kind {
         let response = Envelope::response_to(
             &request,
@@ -451,7 +451,7 @@ async fn handle_authenticated_bidi(
                 "retryable": false,
             }),
         );
-        send_response(&mut send, &response).await;
+        send_response(&mut send, &response, ctx.inbound_read_timeout).await;
     } else if !request.kind.expects_response() {
         let response = Envelope::response_to(
             &request,
@@ -463,7 +463,7 @@ async fn handle_authenticated_bidi(
                 "retryable": false,
             }),
         );
-        send_response(&mut send, &response).await;
+        send_response(&mut send, &response, ctx.inbound_read_timeout).await;
     } else {
         let request_arc = Arc::new(request.clone());
         let response = if let Some(ref handler) = ctx.response_handler {
@@ -474,7 +474,7 @@ async fn handle_authenticated_bidi(
         } else {
             default_error_response(&request, ctx.local_agent_id.as_str())
         };
-        send_response(&mut send, &response).await;
+        send_response(&mut send, &response, ctx.inbound_read_timeout).await;
     }
 }
 
@@ -528,9 +528,12 @@ fn bounded_malformed_reason(err: &serde_json::Error) -> String {
     bounded
 }
 
-async fn send_response(send: &mut quinn::SendStream, response: &Envelope) {
+async fn send_response(send: &mut quinn::SendStream, response: &Envelope, write_timeout: Duration) {
     if let Ok(response_bytes) = response.wire_encode()
-        && write_framed(send, &response_bytes).await.is_ok()
+        && matches!(
+            timeout(write_timeout, write_framed(send, &response_bytes)).await,
+            Ok(Ok(()))
+        )
     {
         let _ = send.finish();
     }
