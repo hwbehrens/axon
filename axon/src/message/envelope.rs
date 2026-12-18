@@ -347,15 +347,33 @@ impl Envelope {
         Ok(())
     }
 
-    /// Serialize for QUIC wire transport.
+    /// Serialize for QUIC wire transport without cloning the payload.
     ///
     /// The wire format carries only `id`, `kind`, `payload`, and optional
-    /// `ref`; daemon-local routing fields (`from`, `to`) are stripped.
+    /// `ref`; daemon-local routing fields (`from`, `to`) are omitted.
     pub fn wire_encode(&self) -> Result<Vec<u8>> {
-        let mut wire = self.clone();
-        wire.from = None;
-        wire.to = None;
-        encode(&wire)
+        #[derive(Serialize)]
+        struct WireEnvelopeRef<'a> {
+            id: Uuid,
+            kind: &'a MessageKind,
+            #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+            ref_id: Option<Uuid>,
+            payload: &'a RawValue,
+        }
+        let wire = WireEnvelopeRef {
+            id: self.id,
+            kind: &self.kind,
+            ref_id: self.ref_id,
+            payload: &self.payload,
+        };
+        let json = serde_json::to_vec(&wire)?;
+        if json.len() > MAX_MESSAGE_SIZE as usize {
+            bail!(
+                "message size {} exceeds maximum {MAX_MESSAGE_SIZE}",
+                json.len()
+            );
+        }
+        Ok(json)
     }
 }
 

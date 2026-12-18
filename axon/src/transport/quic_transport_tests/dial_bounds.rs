@@ -34,10 +34,8 @@ fn observed_candidates_never_precede_configured_locators() {
     let observed_lower: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let observed_higher: SocketAddr = "127.0.0.1:60000".parse().unwrap();
 
-    let ordered = super::super::dial::order_dial_addresses(
-        vec![configured],
-        vec![observed_higher, observed_lower],
-    );
+    let ordered =
+        super::super::order_dial_addresses(vec![configured], vec![observed_higher, observed_lower]);
     assert_eq!(
         ordered,
         vec![configured, observed_lower, observed_higher],

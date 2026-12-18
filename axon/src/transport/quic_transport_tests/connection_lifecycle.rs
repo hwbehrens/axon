@@ -1,5 +1,3 @@
-use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -127,11 +125,7 @@ async fn poisoned_epoch_lock_fails_admission_closed() {
     let manager = &trio.transport_a;
 
     // Poison the epoch lock: a holder panics while holding it.
-    let epochs = Arc::clone(&manager.enrollment_epochs);
-    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _guard = epochs.lock().expect("lock before poisoning");
-        panic!("intentional: poison the enrollment epoch lock");
-    }));
+    manager.enrollment_epochs.poison_for_test();
 
     // Admission fails CLOSED for every captured epoch while poisoned.
     assert!(!manager.admission_gate(trio.agent_b.clone(), 0)());

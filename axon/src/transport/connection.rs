@@ -1,8 +1,10 @@
+//! Established QUIC connection loop, stream framing, outbound send phases,
+//! and inbound unidirectional/bidirectional stream handlers.
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::pki_types::CertificateDer;
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -16,7 +18,7 @@ use crate::message::{AgentId, Envelope, MessageKind};
 
 use super::MAX_MESSAGE_SIZE_USIZE;
 use super::quic_transport::ResponseHandlerFn;
-use super::tls::{derive_agent_id_from_pubkey_bytes, extract_ed25519_pubkey_from_cert_der};
+use super::tls::extract_ed25519_pubkey_from_cert_der;
 
 // ---------------------------------------------------------------------------
 // Framing helpers — stream-delimited read/write on QUIC streams
@@ -42,25 +44,26 @@ pub(crate) async fn read_framed(stream: &mut quinn::RecvStream) -> Result<Vec<u8
     Ok(buf)
 }
 
-/// A transport send failure annotated with delivery ambiguity.
+// ---------------------------------------------------------------------------
+// Send errors & whole-exchange deadline accounting
+// ---------------------------------------------------------------------------
+
+/// A transport send failure annotated with delivery ambiguity and timeout
+/// classification.
 ///
 /// `ambiguous` is true once payload bytes may already have reached the peer:
 /// retrying such a send can duplicate application delivery, which violates
-/// AXON's documented at-most-once guarantee for fire-and-forget messages.
-/// The boundary is PAYLOAD bytes, not connection establishment: a failure
-/// after the peer is connected but before any byte was written is still
-/// provably undelivered, so it stays non-ambiguous and safe to
+/// AXON's at-most-once guarantee for fire-and-forget messages. The boundary is
+/// PAYLOAD bytes, not connection establishment: a failure after connecting but
+/// before any payload byte is written is provably undelivered and safe to
 /// refresh-and-retry.
 ///
-/// `timed_out` marks budget exhaustion so callers can surface the distinct
-/// `timeout` contract instead of `peer_unreachable` (spec/IPC.md §5).
+/// `timed_out` marks budget exhaustion so callers surface the distinct
+/// `timeout` IPC code instead of `peer_unreachable` (spec/IPC.md §5).
 #[derive(Debug)]
 pub struct SendError {
-    /// Underlying failure.
     pub inner: anyhow::Error,
-    /// True once payload bytes may already have reached the peer.
     pub ambiguous: bool,
-    /// True when the failure was budget exhaustion rather than an error.
     pub timed_out: bool,
 }
 
@@ -82,7 +85,7 @@ impl SendError {
     }
 
     /// Budget exhaustion before any payload byte was written (dial lock,
-    /// resolution, handshake, stream open, and the pre-write frame check).
+    /// resolution, handshake, stream open, or pre-write check).
     pub(crate) fn pre_send_timeout(inner: anyhow::Error) -> Self {
         Self {
             inner,
@@ -91,7 +94,7 @@ impl SendError {
         }
     }
 
-    /// Budget exhaustion after bytes may have been written.
+    /// Budget exhaustion after payload bytes may have been written.
     fn timeout(inner: anyhow::Error) -> Self {
         Self {
             inner,
@@ -107,25 +110,16 @@ impl std::fmt::Display for SendError {
     }
 }
 
-/// Whether a failed exchange may be retried on a refreshed connection.
-/// Requests keep the single documented transport-level retry (DEC-016):
-/// their reply correlation is specified as at-most-one-reply, not
-/// exactly-once execution. Fire-and-forget kinds may only be retried when
-/// the failure is provably pre-delivery.
+/// Whether a failed exchange may be retried once on a refreshed connection.
+/// Requests keep the single documented transport-level retry (DEC-016): reply
+/// correlation is at-most-one-reply, not exactly-once execution. Fire-and-
+/// forget kinds retry only when failure is provably pre-delivery.
 pub(crate) fn retry_permitted(kind: &MessageKind, error: &SendError) -> bool {
     kind.expects_response() || !error.ambiguous
 }
 
-/// Remaining budget before an absolute exchange deadline for a phase in
-/// which NO payload byte has been written yet: exhaustion is provably
-/// undelivered, so the failure stays non-ambiguous and a fire-and-forget
-/// retry remains at-most-once.
-///
-/// Recomputed immediately before EVERY pre-delivery await so no phase
-/// receives a fresh full budget: dialing, the stream open, and the
-/// pre-write frame check all share one whole-exchange deadline. A caller
-/// asking for a 1-second exchange must never wait longer than 1 second in
-/// total.
+/// Remaining budget before `deadline` for a phase where NO payload byte has
+/// been written yet (exhaustion stays non-ambiguous).
 pub(crate) fn remaining_budget(
     deadline: Instant,
     phase: &'static str,
@@ -135,11 +129,8 @@ pub(crate) fn remaining_budget(
         .ok_or_else(|| SendError::pre_send_timeout(anyhow!("send budget exhausted before {phase}")))
 }
 
-/// Remaining budget for a phase that runs after payload bytes may already
-/// have reached the peer (the response-read pre-check, which follows a
-/// successful `write_framed` and `send.finish()`): budget exhaustion there
-/// must be classified ambiguous so the daemon keeps the delivery-status
-/// warning instead of claiming the peer was never reached.
+/// Remaining budget for a phase after payload bytes may already have reached
+/// the peer (exhaustion is ambiguous so callers retain the retry warning).
 pub(crate) fn remaining_budget_after_write(
     deadline: Instant,
     phase: &'static str,
@@ -148,6 +139,10 @@ pub(crate) fn remaining_budget_after_write(
         .checked_duration_since(Instant::now())
         .ok_or_else(|| SendError::timeout(anyhow!("send budget exhausted before {phase}")))
 }
+
+// ---------------------------------------------------------------------------
+// Outbound send paths
+// ---------------------------------------------------------------------------
 
 pub(crate) async fn send_unidirectional(
     connection: &quinn::Connection,
@@ -163,15 +158,11 @@ pub(crate) async fn send_unidirectional(
         connection.open_uni(),
     )
     .await
-    // A timed-out open returns no stream and `write_framed` never ran, so
-    // zero payload bytes can exist: keep it non-ambiguous like the budget
-    // pre-check above.
     .map_err(|_| SendError::pre_send_timeout(anyhow!("uni stream open exceeded send budget")))?
     .map_err(|err| {
         SendError::pre_send(anyhow::Error::new(err).context("failed to open uni stream"))
     })?;
-    // Past this point the payload may reach the peer: every failure is
-    // classified ambiguous.
+    // Past this point payload bytes may reach the peer: failures are ambiguous.
     tokio::time::timeout(
         remaining_budget(deadline, "uni frame write")?,
         write_framed(&mut stream, &bytes),
@@ -187,6 +178,7 @@ pub(crate) async fn send_unidirectional(
 
 pub(crate) async fn send_request(
     connection: &quinn::Connection,
+    peer_id: &AgentId,
     envelope: Envelope,
     local_agent_id: &AgentId,
     deadline: Instant,
@@ -200,20 +192,12 @@ pub(crate) async fn send_request(
         connection.open_bi(),
     )
     .await
-    // A timed-out open returns no stream and `write_framed` never ran, so
-    // zero payload bytes can exist: keep it non-ambiguous like the budget
-    // pre-check above.
     .map_err(|_| SendError::pre_send_timeout(anyhow!("bidi stream open exceeded send budget")))?
     .map_err(|err| {
         SendError::pre_send(anyhow::Error::new(err).context("failed to open bidi stream"))
     })?;
-    // Stream credits are peer-controlled: an unbounded write here would let
-    // a trusted peer stall the exchange past its deadline.
-    //
-    // The budget pre-check runs before `write_framed` is ever polled, so its
-    // exhaustion means zero payload bytes and must stay non-ambiguous. The
-    // in-flight timeout arm below stays ambiguous: a stalled write may
-    // already have pushed part or all of the frame.
+    // Pre-write budget exhaustion stays non-ambiguous; in-flight write timeout
+    // is ambiguous because partial/complete bytes may already have reached the peer.
     tokio::time::timeout(
         remaining_budget(deadline, "request frame write")?,
         write_framed(&mut send, &bytes),
@@ -242,8 +226,7 @@ pub(crate) async fn send_request(
         .validate()
         .map_err(|err| SendError::ambiguous(err.context("response envelope failed validation")))?;
     validate_bidi_response(&response, envelope.id).map_err(SendError::ambiguous)?;
-    let peer_id = derive_peer_id_from_connection(connection).map_err(SendError::ambiguous)?;
-    overwrite_authenticated_identity(&mut response, &peer_id, local_agent_id);
+    overwrite_authenticated_identity(&mut response, peer_id, local_agent_id);
     Ok(response)
 }
 
@@ -265,7 +248,7 @@ fn validate_bidi_response(response: &Envelope, request_id: Uuid) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Default error response for unhandled bidi requests
+// Default error response & authenticated peer-ID derivation
 // ---------------------------------------------------------------------------
 
 /// Default response for unhandled bidi requests when no response handler is
@@ -286,68 +269,53 @@ pub fn default_error_response(request: &Envelope, local_agent_id: &str) -> Envel
     )
 }
 
-// ---------------------------------------------------------------------------
-// Peer public-key extraction
-// ---------------------------------------------------------------------------
-
-pub(crate) fn extract_peer_pubkey_base64_from_connection(
-    connection: &quinn::Connection,
-) -> Result<String> {
+/// Derive the canonical authenticated [`AgentId`] directly from the peer's
+/// mTLS certificate public key (no intermediate base64 round-trip).
+pub(crate) fn derive_peer_id_from_connection(connection: &quinn::Connection) -> Result<AgentId> {
     let identity = connection
         .peer_identity()
         .ok_or_else(|| anyhow!("peer did not provide an identity"))?;
     let certs = identity
         .downcast::<Vec<CertificateDer>>()
         .map_err(|_| anyhow!("peer identity was not a rustls certificate chain"))?;
-
     let cert = certs
         .first()
         .ok_or_else(|| anyhow!("peer certificate chain is empty"))?;
-
-    let key = extract_ed25519_pubkey_from_cert_der(cert.as_ref())?;
-    Ok(STANDARD.encode(key))
+    let pubkey = extract_ed25519_pubkey_from_cert_der(cert.as_ref())?;
+    AgentId::from_pubkey_bytes(&pubkey)
 }
 
-pub(crate) fn derive_peer_id_from_connection(connection: &quinn::Connection) -> Result<String> {
-    let peer_cert_pubkey_b64 = extract_peer_pubkey_base64_from_connection(connection)?;
-    let pubkey_bytes = STANDARD
-        .decode(&peer_cert_pubkey_b64)
-        .context("failed to decode peer cert public key from base64")?;
-    Ok(derive_agent_id_from_pubkey_bytes(&pubkey_bytes))
-}
-
-pub(super) fn overwrite_authenticated_identity(
+fn overwrite_authenticated_identity(
     envelope: &mut Envelope,
-    peer_id: &str,
+    peer_id: &AgentId,
     local_agent_id: &AgentId,
 ) {
-    envelope.from = Some(
-        AgentId::parse(peer_id).expect("peer Agent ID is derived from authenticated key material"),
-    );
+    envelope.from = Some(peer_id.clone());
     envelope.to = Some(local_agent_id.clone());
 }
 
 // ---------------------------------------------------------------------------
-// Connection loop
+// Inbound connection loop & stream handlers
 // ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ConnectionContext {
+    local_agent_id: AgentId,
+    inbound_tx: broadcast::Sender<Arc<Envelope>>,
+    response_handler: Option<ResponseHandlerFn>,
+    inbound_read_timeout: Duration,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_connection(
     connection: quinn::Connection,
+    peer_id: AgentId,
     local_agent_id: AgentId,
     inbound_tx: broadcast::Sender<Arc<Envelope>>,
     cancel: CancellationToken,
     response_handler: Option<ResponseHandlerFn>,
     inbound_read_timeout: Duration,
 ) {
-    let peer_id = match derive_peer_id_from_connection(&connection) {
-        Ok(peer_id) => peer_id,
-        Err(err) => {
-            warn!(error = %err, "failed to derive peer id from TLS identity");
-            return;
-        }
-    };
-
     let ctx = Arc::new(ConnectionContext {
         local_agent_id,
         inbound_tx,
@@ -402,10 +370,149 @@ pub(crate) async fn run_connection(
     while streams.join_next().await.is_some() {}
 }
 
-#[path = "connection_streams.rs"]
-mod streams;
+async fn handle_uni_stream(
+    ctx: &ConnectionContext,
+    peer_id: &AgentId,
+    mut recv: quinn::RecvStream,
+) {
+    match timeout(ctx.inbound_read_timeout, read_framed(&mut recv)).await {
+        Ok(Ok(bytes)) => match serde_json::from_slice::<Envelope>(&bytes) {
+            Ok(mut envelope) => {
+                overwrite_authenticated_identity(&mut envelope, peer_id, &ctx.local_agent_id);
+                if !envelope.kind.is_allowed_on_unidirectional() {
+                    debug!(kind = %envelope.kind, "dropping kind that is invalid on uni stream");
+                } else if let Err(err) = envelope.validate() {
+                    debug!(error = %err, "dropping invalid uni envelope");
+                } else {
+                    let _ = ctx.inbound_tx.send(Arc::new(envelope));
+                }
+            }
+            Err(err) => {
+                warn!(
+                    error = %bounded_malformed_reason(&err),
+                    peer = %peer_id,
+                    "dropping malformed uni envelope"
+                );
+            }
+        },
+        Ok(Err(err)) => {
+            warn!(error = %err, peer = %peer_id, "failed reading uni stream");
+        }
+        Err(_) => {
+            warn!(peer = %peer_id, "uni stream read timed out");
+        }
+    }
+}
 
-use streams::{ConnectionContext, handle_bidi_stream, handle_uni_stream};
+async fn handle_authenticated_bidi(
+    ctx: &ConnectionContext,
+    request: Envelope,
+    mut send: quinn::SendStream,
+) {
+    if let Err(err) = request.validate() {
+        let response = Envelope::response_to(
+            &request,
+            ctx.local_agent_id.clone(),
+            MessageKind::Error,
+            json!({
+                "code": "invalid_envelope",
+                "message": format!("envelope validation failed: {err}"),
+                "retryable": false,
+            }),
+        );
+        send_response(&mut send, &response).await;
+    } else if let MessageKind::Unknown(kind) = &request.kind {
+        let response = Envelope::response_to(
+            &request,
+            ctx.local_agent_id.clone(),
+            MessageKind::Error,
+            json!({
+                "code": "unsupported_kind",
+                "message": format!(
+                    "unsupported message kind '{}' on bidirectional stream",
+                    kind.chars().take(64).collect::<String>()
+                ),
+                "retryable": false,
+            }),
+        );
+        send_response(&mut send, &response).await;
+    } else if !request.kind.expects_response() {
+        let response = Envelope::response_to(
+            &request,
+            ctx.local_agent_id.clone(),
+            MessageKind::Error,
+            json!({
+                "code": "invalid_envelope",
+                "message": format!("message kind '{}' cannot initiate a bidirectional stream", request.kind),
+                "retryable": false,
+            }),
+        );
+        send_response(&mut send, &response).await;
+    } else {
+        let request_arc = Arc::new(request.clone());
+        let response = if let Some(ref handler) = ctx.response_handler {
+            match handler(request_arc).await {
+                Some(resp) => resp,
+                None => default_error_response(&request, ctx.local_agent_id.as_str()),
+            }
+        } else {
+            default_error_response(&request, ctx.local_agent_id.as_str())
+        };
+        send_response(&mut send, &response).await;
+    }
+}
+
+async fn handle_bidi_stream(
+    ctx: &ConnectionContext,
+    peer_id: &AgentId,
+    send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) {
+    let mut request = match timeout(ctx.inbound_read_timeout, read_framed(&mut recv)).await {
+        Ok(Ok(bytes)) => match serde_json::from_slice::<Envelope>(&bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(
+                    error = %bounded_malformed_reason(&err),
+                    peer = %peer_id,
+                    "dropping malformed bidi envelope"
+                );
+                return;
+            }
+        },
+        Ok(Err(err)) => {
+            warn!(error = %err, peer = %peer_id, "failed reading bidi stream");
+            return;
+        }
+        Err(_) => {
+            warn!(peer = %peer_id, "bidi stream read timed out");
+            return;
+        }
+    };
+
+    overwrite_authenticated_identity(&mut request, peer_id, &ctx.local_agent_id);
+    handle_authenticated_bidi(ctx, request, send).await;
+}
+
+/// Cap logged serde_json errors so attacker-controlled fragments cannot flood
+/// warning logs (spec/SPEC.md §9).
+fn bounded_malformed_reason(err: &serde_json::Error) -> String {
+    const MAX_CHARS: usize = 256;
+    let text = err.to_string();
+    let mut bounded: String = text.chars().take(MAX_CHARS).collect();
+    if bounded.len() < text.len() {
+        bounded.push('…');
+    }
+    bounded
+}
+
+async fn send_response(send: &mut quinn::SendStream, response: &Envelope) {
+    if let Ok(response_bytes) = response.wire_encode()
+        && write_framed(send, &response_bytes).await.is_ok()
+    {
+        let _ = send.finish();
+    }
+}
 
 #[cfg(test)]
 #[path = "connection_tests.rs"]

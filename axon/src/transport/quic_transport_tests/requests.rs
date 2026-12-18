@@ -85,12 +85,13 @@ async fn unknown_bidi_kind_is_answered_with_unsupported_kind() {
 
     let request = Envelope::new(
         agent_a.clone(),
-        peer_b,
+        peer_b.clone(),
         MessageKind::unknown("future_kind_v99"),
         json!({"future": true}),
     );
     let response = crate::transport::connection::send_request(
         &connection,
+        &peer_b,
         request.clone(),
         &agent_a,
         Instant::now() + Duration::from_secs(5),
@@ -138,12 +139,13 @@ async fn expired_budget_fails_before_the_bidi_stream_open_without_ambiguity() {
 
     let request = Envelope::new(
         agent_a.clone(),
-        peer_b,
+        peer_b.clone(),
         MessageKind::Request,
         json!({"question": "budget already gone?"}),
     );
     let err = crate::transport::connection::send_request(
         &connection,
+        &peer_b,
         request,
         &agent_a,
         Instant::now() - Duration::from_secs(1),
@@ -196,12 +198,13 @@ async fn in_flight_bidi_open_timeout_is_classified_pre_send() {
 
     let request = Envelope::new(
         agent_a.clone(),
-        peer_b,
+        peer_b.clone(),
         MessageKind::Request,
         json!({ "question": "any credit left?" }),
     );
     let err = crate::transport::connection::send_request(
         &connection,
+        &peer_b,
         request,
         &agent_a,
         Instant::now() + Duration::from_millis(300),

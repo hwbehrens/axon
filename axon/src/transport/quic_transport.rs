@@ -1,50 +1,48 @@
-use std::collections::HashMap;
-use std::future::Future;
+//! Physical QUIC connection manager: accept loop, outbound dialing,
+//! generation-checked slot admission, reconnect maintenance, and paired
+//! revocation teardown.
+
+use std::collections::{HashMap, HashSet};
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{
-    Arc, Mutex as StdMutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use tokio::sync::{Mutex, Semaphore, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(test)]
-use revoke::RevocationPause;
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use tokio::sync::Notify;
 
 use crate::identity::Identity;
 use crate::message::{AgentId, Envelope};
-use crate::peer_directory::PeerDirectory;
-use crate::transport::PairRequest;
+use crate::peer_directory::{DialTarget, DirectoryError, PeerDirectory, PeerIdentity};
+use crate::transport::{DialPeer, PairRequest};
 
 use super::DIAL_TIMEOUT;
-use super::connection::{SendError, retry_permitted, send_request, send_unidirectional};
-use super::connection_registry::{ConnectionId, ConnectionRegistry};
+use super::connection::{
+    SendError, derive_peer_id_from_connection, remaining_budget, retry_permitted, run_connection,
+    send_request, send_unidirectional,
+};
+use super::connection_registry::{Admission, ConnectionId, ConnectionRegistry, Direction};
+use super::epochs::{EnrollmentEpochs, EpochSnapshot};
 use super::reconnect::ReconnectBook;
-use super::tls::build_endpoint;
+use super::tls::{build_endpoint, with_handshake_remote_addr};
 
 pub type ResponseHandlerFn = Arc<
     dyn Fn(Arc<Envelope>) -> Pin<Box<dyn Future<Output = Option<Envelope>> + Send>> + Send + Sync,
 >;
 
-/// Inbound-envelope receiver that records broadcast gaps.
-///
-/// `recv` has exactly the same contract as
-/// [`broadcast::Receiver::recv`], including surfacing `RecvError::Lagged(n)`
-/// for evicted envelopes; it additionally folds `n` into the manager's gap
-/// counter so a consumer can observe the loss even if it only logs the
-/// error. Every other [`broadcast::Receiver`] method stays available through
-/// `Deref`, so subscriber code written against the raw receiver keeps
-/// working.
-///
-/// Created by [`ConnectionManager::subscribe_inbound_counted`]; the plain
-/// [`ConnectionManager::subscribe_inbound`] API is unchanged for callers
-/// that do not opt into gap accounting.
+/// Inbound-envelope receiver that records broadcast gaps into the manager's
+/// cumulative gap counter while keeping the standard [`broadcast::Receiver`]
+/// contract via `Deref`.
 pub struct InboundReceiver {
     rx: broadcast::Receiver<Arc<Envelope>>,
     gaps: Arc<AtomicU64>,
@@ -76,6 +74,13 @@ impl std::ops::DerefMut for InboundReceiver {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct RevocationPause {
+    armed: AtomicBool,
+    release: Notify,
+}
+
 #[derive(Clone)]
 pub struct ConnectionManager {
     endpoint: quinn::Endpoint,
@@ -83,58 +88,32 @@ pub struct ConnectionManager {
     max_connections: usize,
     registry: ConnectionRegistry,
     connecting_locks: Arc<Mutex<HashMap<AgentId, Arc<Mutex<()>>>>>,
-    /// Per-peer dial cancellation: revoked on close_peer so in-flight dials
-    /// for a removed peer are cancelled, not left running to completion.
+    /// Per-peer dial cancellation: cancelled in `close_peer` so in-flight dials
+    /// for a revoked peer stop immediately.
     dial_cancels: Arc<Mutex<HashMap<AgentId, CancellationToken>>>,
     inbound_tx: broadcast::Sender<Arc<Envelope>>,
     pair_request_tx: broadcast::Sender<PairRequest>,
     connection_semaphore: Arc<Semaphore>,
-    /// Bounds concurrent PRE-AUTHENTICATION inbound handshakes. One stalled
-    /// handshake must not block later inbound connections, and unbounded
-    /// handshake tasks must not accumulate, so each accepted `Incoming`
-    /// holds one permit until its handshake finishes; beyond the bound the
-    /// incoming connection is refused immediately. The authoritative
-    /// connection limit stays on `connection_semaphore` (checked after
-    /// mTLS completes).
+    /// Bounds concurrent pre-authentication inbound handshakes so one stalled
+    /// handshake cannot block later inbound connections or accumulate tasks.
     handshake_semaphore: Arc<Semaphore>,
-    /// Cumulative inbound envelopes evicted from counted subscribers' views
-    /// (see [`Self::subscribe_inbound_counted`]); lets the daemon surface
-    /// broadcast loss instead of only logging it.
     inbound_gaps: Arc<AtomicU64>,
     cancel: CancellationToken,
     response_handler: Option<ResponseHandlerFn>,
     inbound_read_timeout: Duration,
     tasks: TaskTracker,
     reconnect: ReconnectBook,
-    /// Enrollment authority: consulted immediately before admitting any
-    /// connection so a revocation that races an in-flight handshake cannot
-    /// land a slot.
     directory: PeerDirectory,
-    /// PER-PEER enrollment epochs, bumped ONLY by `close_peer` (revocation).
-    /// Handshake attempts capture the DIALED peer's epoch BEFORE the handshake
-    /// begins and admission re-checks it, so a handshake that raced a
-    /// revocation is rejected at admission even if the same peer was
-    /// re-enrolled before the attempt finished. Without this epoch, a
-    /// pre-revocation outbound handshake or an untracked inbound handshake
-    /// could be admitted against freshly restored trust.
-    ///
-    /// Scoping matters: a GLOBAL epoch would let revoking peer B reject an
-    /// otherwise valid in-flight handshake for unrelated peer A. Entries are
-    /// created lazily on first bump, so the map grows only for peers that
-    /// were actually revoked (local IPC administration), and epochs are never
-    /// reused — pruning entries would allow an ABA reuse against restored
-    /// trust. Reads take a short std mutex; no await runs under it.
-    enrollment_epochs: Arc<StdMutex<HashMap<AgentId, Arc<AtomicU64>>>>,
-    /// Test-only determinism gate, scoped PER MANAGER (never global, so
-    /// parallel tests cannot interfere): when armed, this manager's
-    /// in-flight revocations pause between the directory commit and
-    /// transport teardown, letting tests cancel the caller or start
-    /// `close_all` inside the pairing window deterministically.
+    enrollment_epochs: EnrollmentEpochs,
     #[cfg(test)]
     revocation_pause: Arc<RevocationPause>,
 }
 
 impl ConnectionManager {
+    // -----------------------------------------------------------------------
+    // Construction & public queries
+    // -----------------------------------------------------------------------
+
     pub async fn bind(
         bind_addr: SocketAddr,
         identity: &Identity,
@@ -194,7 +173,7 @@ impl ConnectionManager {
             tasks: TaskTracker::new(),
             reconnect: ReconnectBook::default(),
             directory,
-            enrollment_epochs: Arc::new(StdMutex::new(HashMap::new())),
+            enrollment_epochs: EnrollmentEpochs::default(),
             #[cfg(test)]
             revocation_pause: Arc::new(RevocationPause::default()),
         };
@@ -206,10 +185,6 @@ impl ConnectionManager {
         self.inbound_tx.subscribe()
     }
 
-    /// Like [`Self::subscribe_inbound`], but the returned receiver folds
-    /// broadcast lag into a shared gap counter. `recv` reports the same
-    /// `RecvError::Lagged(n)` a raw receiver does, so a consumer can both
-    /// observe and count evictions.
     pub fn subscribe_inbound_counted(&self) -> InboundReceiver {
         InboundReceiver {
             rx: self.inbound_tx.subscribe(),
@@ -217,10 +192,6 @@ impl ConnectionManager {
         }
     }
 
-    /// Cumulative inbound envelopes that counted subscribers observed as
-    /// evicted by broadcast lag. Zero until a counted subscription is used;
-    /// the daemon can poll this after a `RecvError::Lagged` to reconcile
-    /// and notify clients about delivery gaps instead of only warning.
     pub fn inbound_gap_count(&self) -> u64 {
         self.inbound_gaps.load(Ordering::Relaxed)
     }
@@ -234,9 +205,9 @@ impl ConnectionManager {
     }
 
     /// Opaque installation ID of the peer's currently authoritative live
-    /// connection, if any. Changes on every new connection installation
-    /// (including cross-dial replacements), letting connection-scoped caches
-    /// reject stale records across reconnects.
+    /// connection, if any. Fresh on every slot installation (including
+    /// cross-dial replacements), letting connection-scoped caches reject stale
+    /// entries across reconnects.
     pub async fn connection_id(&self, agent_id: &AgentId) -> Option<ConnectionId> {
         self.registry.live_connection_id(agent_id).await
     }
@@ -245,18 +216,46 @@ impl ConnectionManager {
         self.registry.count().await
     }
 
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.endpoint
+            .local_addr()
+            .context("failed to get local address")
+    }
+
+    // -----------------------------------------------------------------------
+    // Revocation & shutdown
+    // -----------------------------------------------------------------------
+
+    /// Revoke a peer through the single sanctioned pairing: commit trust
+    /// removal to `PeerDirectory` first, then tear down transport state
+    /// (`close_peer`).
+    ///
+    /// Runs on a tracked task detached from the caller's future so caller
+    /// cancellation cannot leave a live connection stranded against revoked
+    /// trust, and `close_all` drains in-flight revocations at shutdown.
+    pub async fn revoke_peer(&self, agent_id: &AgentId) -> Result<PeerIdentity, DirectoryError> {
+        let manager = self.clone();
+        let agent_id = agent_id.clone();
+        self.tasks
+            .spawn(async move {
+                let identity = manager.directory.remove_peer(&agent_id).await?;
+                #[cfg(test)]
+                if manager.revocation_pause.armed.load(Ordering::Acquire) {
+                    manager.revocation_pause.release.notified().await;
+                }
+                manager.close_peer(&agent_id, b"peer revoked").await;
+                Ok(identity)
+            })
+            .await
+            .map_err(|err| {
+                DirectoryError::Persist(anyhow!("revocation task failed before teardown: {err}"))
+            })?
+    }
+
     pub async fn close_peer(&self, agent_id: &AgentId, reason: &'static [u8]) {
-        // Advance THIS peer's enrollment epoch FIRST so every handshake that
-        // began before this revocation — outbound dials tracked here and
-        // inbound handshakes captured in the accept loop alike — fails its
-        // admission gate even if the peer is re-enrolled moments later. A
-        // trusted attempt must start (and capture the new epoch) after
-        // revocation. Peer-scoping keeps unrelated in-flight handshakes
-        // valid: revoking B must not reject A's handshake.
-        self.advance_enrollment_epoch(agent_id);
-        // Cancel and retire any in-flight dials for this peer next: the
-        // IPC revocation contract requires cancelling attempts, not merely
-        // refusing their admission when they finish.
+        // Advance THIS peer's enrollment epoch first so any handshake started
+        // before revocation fails admission even if the peer is re-enrolled.
+        self.enrollment_epochs.advance(agent_id);
         let dial_cancel = self.dial_cancels.lock().await.remove(agent_id);
         if let Some(token) = dial_cancel {
             token.cancel();
@@ -265,8 +264,27 @@ impl ConnectionManager {
         self.connecting_locks.lock().await.remove(agent_id);
     }
 
+    pub async fn close_all(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+        self.registry.close_all().await;
+        self.tasks.close();
+        if tokio::time::timeout(Duration::from_secs(2), self.tasks.wait())
+            .await
+            .is_err()
+        {
+            warn!(
+                "timed out waiting for connection tasks to stop; \
+                 residual tasks observe cancellation and will exit"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Reconnect maintenance & outbound exchanges
+    // -----------------------------------------------------------------------
+
     pub async fn maintain(&self) {
-        let enrolled: std::collections::HashSet<_> = self
+        let enrolled: HashSet<_> = self
             .directory
             .enrolled_agent_ids()
             .await
@@ -286,15 +304,8 @@ impl ConnectionManager {
             let manager = self.clone();
             let dial_cancel = manager.dial_token(&peer).await;
             self.tasks.spawn(async move {
-                // Observe shutdown AND per-peer revocation: a dial stuck in
-                // a handshake must not outlive close_all's join window as a
-                // detached task, nor keep dialing after removal.
                 tokio::select! {
                     _ = manager.cancel.cancelled() => {
-                        // Shutdown/revocation ended the attempt without a dial
-                        // outcome: release the ticket or the entry would stay
-                        // `in_flight` forever and maintenance could never claim
-                        // another attempt for this peer after re-enrollment.
                         manager.reconnect.abandoned(&peer, ticket).await;
                     }
                     _ = dial_cancel.cancelled() => {
@@ -332,28 +343,15 @@ impl ConnectionManager {
 
     /// Send an envelope and return both the response (if any) and the
     /// authoritative [`ConnectionId`] of the physical connection that carried
-    /// the exchange. Used by connection-scoped caches (like capability pulls)
-    /// to reject responses whose connection has since been superseded.
+    /// the exchange.
     pub(crate) async fn send_to_with_instance(
         &self,
         peer: &AgentId,
         envelope: Envelope,
         request_timeout: Duration,
     ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
-        // A send that collides with cross-dial convergence can fail on a
-        // connection that loses the tie-break and is closed moments later
-        // (DEC-014). Q-006: failure invalidates the suspect slot, so the
-        // exchange redials instead of surfacing a transient error for a
-        // reachable peer. One retry against the refreshed authoritative
-        // slot.
-        //
-        // The deadline covers the whole exchange (dial + write + response)
-        // and is enforced INSIDE this call, never by an external canceller:
-        // a dropped future could skip `send_once`'s retirement of the exact
-        // failed connection. Every failure here flows through normal error
-        // returns, so retirement is unconditional on failure. Checked add:
-        // a hostile `timeout_secs` must overflow into a typed error, not a
-        // panic that leaks the caller's reserved send slot.
+        // Whole-exchange deadline enforced inside this call (never an outer
+        // timeout that drops the future and skips retiring the failed slot).
         let deadline = Instant::now().checked_add(request_timeout).ok_or_else(|| {
             SendError::pre_send_timeout(anyhow!("request timeout exceeds the supported range"))
         })?;
@@ -366,16 +364,8 @@ impl ConnectionManager {
                     "send failed on suspect slot"
                 );
                 if !retry_permitted(&envelope.kind, &first_error) {
-                    // Ambiguous fire-and-forget failure: the message may
-                    // already have been delivered and broadcast by the peer,
-                    // so a retry could duplicate application delivery.
-                    // At-most-once wins; surface the error to the caller.
                     return Err(first_error);
                 }
-                // A retry can only make progress while the whole-exchange
-                // budget still has time left. Once it is exhausted, a redial
-                // could only fail with a generic budget error that would
-                // replace this informative failure; preserve the first error.
                 if Instant::now() >= deadline {
                     return Err(first_error);
                 }
@@ -392,7 +382,7 @@ impl ConnectionManager {
     ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
         let (instance_id, connection) = self.connect_peer(peer, deadline).await?;
         let result = if envelope.kind.expects_response() {
-            send_request(&connection, envelope, &self.local_agent_id, deadline)
+            send_request(&connection, peer, envelope, &self.local_agent_id, deadline)
                 .await
                 .map(Some)
         } else {
@@ -401,9 +391,8 @@ impl ConnectionManager {
                 .map(|()| None)
         };
         if result.is_err() {
-            // Retire only the slot this failed exchange used, telling the
-            // peer so its mirror slot clears too. A newer, authoritative
-            // replacement (cross-dial winner) must survive untouched.
+            // Retire only the exact slot this failed exchange used so a newer
+            // cross-dial replacement survives untouched.
             self.registry
                 .retire_if_current_connection(peer, &connection, b"send failed on suspect slot")
                 .await;
@@ -411,46 +400,413 @@ impl ConnectionManager {
         result.map(|response| (response, instance_id))
     }
 
-    /// Dial with a bounded handshake. All awaits before slot installation
-    /// are either quick lock operations or this bounded handshake, so no
-    /// cancellation point exists between the admission gate and slot
-    /// installation that could leave a half-registered slot.
-    pub async fn close_all(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
-        self.registry.close_all().await;
-        // Every tracked task observes `cancel` (accept loop, connection
-        // loops via run_connection, reconnect dials above), so this join is
-        // bounded in practice; the timeout only guards pathological stalls.
-        self.tasks.close();
-        if tokio::time::timeout(Duration::from_secs(2), self.tasks.wait())
+    pub async fn ensure_connection(&self, peer: &DialPeer) -> Result<quinn::Connection> {
+        self.dial(peer, Instant::now() + DIAL_TIMEOUT)
             .await
-            .is_err()
+            .map(|(_, connection)| connection)
+            .map_err(|err| err.inner)
+    }
+
+    // -----------------------------------------------------------------------
+    // Outbound dialing
+    // -----------------------------------------------------------------------
+
+    async fn dial_token(&self, peer: &AgentId) -> CancellationToken {
+        self.dial_cancels
+            .lock()
+            .await
+            .entry(peer.clone())
+            .or_default()
+            .clone()
+    }
+
+    async fn connect_peer(
+        &self,
+        peer: &AgentId,
+        deadline: Instant,
+    ) -> Result<(ConnectionId, quinn::Connection), SendError> {
+        if let Some(existing) = self.registry.live_slot_with_id(peer).await {
+            return Ok(existing);
+        }
+        let dial_cancel = self.dial_token(peer).await;
+        let targets = tokio::time::timeout(
+            remaining_budget(deadline, "peer lookup")?,
+            self.directory.dial_targets(peer),
+        )
+        .await
+        .map_err(|_| {
+            SendError::pre_send_timeout(anyhow!("peer lookup for {peer} exceeded send budget"))
+        })?;
+
+        let mut configured = Vec::new();
+        let mut observed = Vec::new();
+        let mut last_error = None;
+        for target in targets {
+            match target {
+                DialTarget::Observed(address) => observed.push(address),
+                DialTarget::Configured(locator) => {
+                    let Some(resolve_budget) = deadline.checked_duration_since(Instant::now())
+                    else {
+                        last_error = Some(SendError::pre_send_timeout(anyhow!(
+                            "send budget exhausted before resolving {:?}",
+                            locator
+                        )));
+                        break;
+                    };
+                    let outcome = tokio::select! {
+                        _ = dial_cancel.cancelled() => None,
+                        result = tokio::time::timeout(resolve_budget, locator.resolve()) => {
+                            Some(result)
+                        }
+                    };
+                    match outcome {
+                        None => {
+                            last_error = Some(SendError::pre_send(anyhow!(
+                                "dial to peer {peer} was cancelled during resolution"
+                            )));
+                            break;
+                        }
+                        Some(Ok(Ok(resolved))) => configured.extend(resolved),
+                        Some(Ok(Err(err))) => last_error = Some(SendError::pre_send(err)),
+                        Some(Err(_)) => {
+                            last_error = Some(SendError::pre_send_timeout(anyhow!(
+                                "locator resolution exceeded send budget"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let addresses = order_dial_addresses(configured, observed);
+        for (index, addr) in addresses.iter().enumerate() {
+            if dial_cancel.is_cancelled() {
+                return Err(SendError::pre_send(anyhow!(
+                    "dial to peer {peer} was cancelled"
+                )));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                last_error = Some(SendError::pre_send_timeout(anyhow!(
+                    "send budget exhausted before dialing {addr}"
+                )));
+                break;
+            };
+            // Fair-share per-endpoint budget so one blackholed address cannot
+            // starve remaining endpoints.
+            let endpoints_left = (addresses.len() - index) as u32;
+            let endpoint_deadline = (Instant::now() + remaining / endpoints_left).min(deadline);
+            match self
+                .dial(
+                    &DialPeer {
+                        agent_id: peer.clone(),
+                        addr: *addr,
+                    },
+                    endpoint_deadline,
+                )
+                .await
+            {
+                Ok(connection) => return Ok(connection),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            SendError::pre_send(anyhow!("peer {peer} has no usable dial target"))
+        }))
+    }
+
+    async fn dial(
+        &self,
+        peer: &DialPeer,
+        deadline: Instant,
+    ) -> Result<(ConnectionId, quinn::Connection), SendError> {
+        if let Some(existing) = self.registry.live_slot_with_id(&peer.agent_id).await {
+            return Ok(existing);
+        }
+        let epoch_at_dial_start = self.enrollment_epochs.peer_epoch(&peer.agent_id);
+        let dial_cancel = self.dial_token(&peer.agent_id).await;
+        let peer_lock = {
+            let mut locks = self.connecting_locks.lock().await;
+            locks
+                .entry(peer.agent_id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = tokio::select! {
+            _ = dial_cancel.cancelled() => {
+                return Err(SendError::pre_send(anyhow!(
+                    "dial to {} was cancelled",
+                    peer.agent_id
+                )));
+            }
+            guard = tokio::time::timeout(
+                remaining_budget(deadline, "per-peer dial lock")
+                    .map_err(|err| SendError::pre_send_timeout(
+                        anyhow!("dial to {} failed: {err}", peer.agent_id)
+                    ))?,
+                peer_lock.lock(),
+            ) => {
+                guard.map_err(|_| {
+                    SendError::pre_send_timeout(anyhow!(
+                        "timed out waiting for the per-peer dial lock for {}",
+                        peer.agent_id
+                    ))
+                })?
+            }
+        };
+        if let Some(existing) = self.registry.live_slot_with_id(&peer.agent_id).await {
+            return Ok(existing);
+        }
+        let permit = self
+            .connection_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SendError::pre_send(anyhow!("connection limit reached")))?;
+        let connecting = self
+            .endpoint
+            .connect(peer.addr, peer.agent_id.as_str())
+            .with_context(|| format!("failed to begin QUIC connect to {}", peer.addr))
+            .map_err(SendError::pre_send)?;
+        let remote_addr = connecting.remote_address();
+        let connection = tokio::select! {
+            _ = dial_cancel.cancelled() => {
+                return Err(SendError::pre_send(anyhow!(
+                    "dial to {} was cancelled",
+                    peer.agent_id
+                )));
+            }
+            result = tokio::time::timeout(
+                remaining_budget(deadline, "QUIC handshake")
+                    .map_err(|err| SendError::pre_send_timeout(
+                        anyhow!("dial to {} failed: {err}", peer.agent_id)
+                    ))?,
+                with_handshake_remote_addr(remote_addr, connecting),
+            ) => result
+                .map_err(|_| SendError::pre_send_timeout(anyhow!(
+                    "QUIC handshake timed out with {}",
+                    peer.addr
+                )))?
+                .with_context(|| format!("QUIC handshake failed with {}", peer.addr))
+                .map_err(SendError::pre_send)?,
+        };
+        let authenticated =
+            derive_peer_id_from_connection(&connection).map_err(SendError::pre_send)?;
+        if authenticated != peer.agent_id {
+            connection.close(0u32.into(), b"authenticated peer mismatch");
+            return Err(SendError::pre_send(anyhow!(
+                "authenticated peer {authenticated} does not match {}",
+                peer.agent_id
+            )));
+        }
+        let gate = self.enrollment_epochs.admission_gate(
+            self.directory.pinning_snapshot(),
+            peer.agent_id.clone(),
+            epoch_at_dial_start,
+        );
+        match self
+            .registry
+            .admit_gated(
+                peer.agent_id.clone(),
+                connection.clone(),
+                Direction::Outbound,
+                gate,
+            )
+            .await
         {
-            warn!(
-                "timed out waiting for connection tasks to stop; \
-                 residual tasks observe cancellation and will exit"
-            );
+            Admission::Accepted {
+                generation,
+                instance_id,
+            } => {
+                self.spawn_connection_loop(
+                    peer.agent_id.clone(),
+                    generation,
+                    connection.clone(),
+                    permit,
+                );
+                Ok((instance_id, connection))
+            }
+            Admission::Existing {
+                connection,
+                instance_id,
+            } => Ok((instance_id, connection)),
+            Admission::Rejected => Err(SendError::pre_send(anyhow!(
+                "peer {} was revoked or admission could not be verified \
+                 during connection setup",
+                peer.agent_id
+            ))),
         }
     }
 
-    pub fn local_addr(&self) -> Result<SocketAddr> {
-        self.endpoint
-            .local_addr()
-            .context("failed to get local address")
+    // -----------------------------------------------------------------------
+    // Inbound accept & connection-loop ownership
+    // -----------------------------------------------------------------------
+
+    fn spawn_accept_loop(&self) {
+        let manager = self.clone();
+        self.tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = manager.cancel.cancelled() => {
+                        info!("QUIC accept loop shutting down");
+                        break;
+                    }
+                    incoming = manager.endpoint.accept() => {
+                        let Some(incoming) = incoming else { break };
+                        let permit = match manager.handshake_semaphore.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                warn!(
+                                    max = manager.max_connections,
+                                    "rejecting handshake: pre-auth handshake limit reached"
+                                );
+                                incoming.refuse();
+                                continue;
+                            }
+                        };
+                        let remote_addr = incoming.remote_address();
+                        // O(1) CoW snapshot of every peer's revocation epoch
+                        // before awaiting the handshake.
+                        let epochs_at_handshake_start = manager.enrollment_epochs.capture_all();
+                        manager.spawn_handshake(
+                            incoming,
+                            remote_addr,
+                            epochs_at_handshake_start,
+                            permit,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_handshake(
+        &self,
+        incoming: quinn::Incoming,
+        remote_addr: SocketAddr,
+        epochs_at_handshake_start: EpochSnapshot,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let manager = self.clone();
+        self.tasks.spawn(async move {
+            let handshake = tokio::select! {
+                _ = manager.cancel.cancelled() => return,
+                result = with_handshake_remote_addr(remote_addr, incoming.into_future()) => result,
+            };
+            drop(permit);
+            match handshake {
+                Ok(connection) => {
+                    manager
+                        .accept_connection(connection, epochs_at_handshake_start)
+                        .await
+                }
+                Err(err) => warn!(error = %err, "failed to accept QUIC connection"),
+            }
+        });
+    }
+
+    async fn accept_connection(
+        &self,
+        connection: quinn::Connection,
+        epochs_at_handshake_start: EpochSnapshot,
+    ) {
+        let permit = match self.connection_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                warn!(
+                    max = self.max_connections,
+                    "rejecting connection: limit reached"
+                );
+                connection.close(0u32.into(), b"connection limit reached");
+                return;
+            }
+        };
+        let peer = match derive_peer_id_from_connection(&connection) {
+            Ok(peer) => peer,
+            Err(err) => {
+                warn!(error = %err, "failed to derive authenticated peer identity");
+                connection.close(0u32.into(), b"invalid peer identity");
+                return;
+            }
+        };
+        debug!(peer = %peer, remote = ?connection.remote_address(), "accepted QUIC connection");
+        let captured_epoch = epochs_at_handshake_start.epoch_for(&peer);
+        let gate = self.enrollment_epochs.admission_gate(
+            self.directory.pinning_snapshot(),
+            peer.clone(),
+            captured_epoch,
+        );
+        let admission = self
+            .registry
+            .admit_gated(peer.clone(), connection.clone(), Direction::Inbound, gate)
+            .await;
+        if let Admission::Accepted { generation, .. } = admission {
+            self.spawn_connection_loop(peer, generation, connection, permit);
+        }
+    }
+
+    fn spawn_connection_loop(
+        &self,
+        peer: AgentId,
+        generation: u64,
+        connection: quinn::Connection,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let manager = self.clone();
+        self.tasks.spawn(async move {
+            let stable_id = connection.stable_id();
+            run_connection(
+                connection,
+                peer.clone(),
+                manager.local_agent_id.clone(),
+                manager.inbound_tx.clone(),
+                manager.cancel.clone(),
+                manager.response_handler.clone(),
+                manager.inbound_read_timeout,
+            )
+            .await;
+            drop(permit);
+            manager
+                .registry
+                .release_if_current(&peer, generation, stable_id)
+                .await;
+        });
+    }
+
+    #[cfg(test)]
+    fn peer_enrollment_epoch(&self, peer: &AgentId) -> u64 {
+        self.enrollment_epochs.peer_epoch(peer)
+    }
+
+    #[cfg(test)]
+    fn capture_enrollment_epochs(&self) -> EpochSnapshot {
+        self.enrollment_epochs.capture_all()
+    }
+
+    #[cfg(test)]
+    fn admission_gate(&self, peer: AgentId, captured_epoch: u64) -> impl Fn() -> bool {
+        self.enrollment_epochs.admission_gate(
+            self.directory.pinning_snapshot(),
+            peer,
+            captured_epoch,
+        )
     }
 }
 
-#[path = "quic_transport_accept.rs"]
-mod accept;
-
-#[path = "quic_transport_dial.rs"]
-mod dial;
-
-#[path = "quic_transport_epochs.rs"]
-mod epochs;
-
-#[path = "quic_transport_revoke.rs"]
-mod revoke;
+/// Dial order for one exchange: configured locators first (explicitly entered
+/// trust anchors, in resolution order), then observed mDNS candidates (sorted
+/// for stable order), deduplicated keeping first occurrence.
+fn order_dial_addresses(
+    configured: Vec<SocketAddr>,
+    mut observed: Vec<SocketAddr>,
+) -> Vec<SocketAddr> {
+    observed.sort();
+    observed.dedup();
+    let mut seen = HashSet::new();
+    configured
+        .into_iter()
+        .chain(observed)
+        .filter(|addr| seen.insert(*addr))
+        .collect()
+}
 
 #[cfg(test)]
 #[path = "quic_transport_tests/mod.rs"]

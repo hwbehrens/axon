@@ -1,5 +1,6 @@
 mod connection;
 mod connection_registry;
+mod epochs;
 mod quic_transport;
 mod reconnect;
 mod tls;
