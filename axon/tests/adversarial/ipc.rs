@@ -34,6 +34,7 @@ async fn concurrent_ipc_flood() {
                             peers_connected: 0,
                             messages_sent: 0,
                             messages_received: 0,
+                            crypto_policy: None,
                             req_id: None,
                         },
                     )
@@ -123,6 +124,7 @@ async fn ipc_malformed_input_resilience() {
                             peers_connected: 0,
                             messages_sent: 0,
                             messages_received: 0,
+                            crypto_policy: None,
                             req_id: None,
                         },
                     )
@@ -198,6 +200,7 @@ async fn ipc_client_disconnect_under_load() {
                             peers_connected: 0,
                             messages_sent: 0,
                             messages_received: 0,
+                            crypto_policy: None,
                             req_id: None,
                         },
                     )

@@ -36,6 +36,8 @@ pub struct StatusReply {
     pub peers_connected: u64,
     pub messages_sent: u64,
     pub messages_received: u64,
+    #[serde(default)]
+    pub crypto_policy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

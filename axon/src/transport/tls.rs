@@ -14,16 +14,19 @@ use tokio::sync::broadcast;
 use tracing::debug;
 use webpki::{EndEntityCert, Error as WebpkiError};
 
+use crate::config::CryptoPolicy;
 use crate::identity::QuicCertificate;
 use crate::message::{AgentId, Envelope};
 use crate::peer_directory::PinningSnapshotHandle;
 use crate::transport::PairRequest;
 
+use super::pqc_kx;
+
 static CRYPTO_PROVIDER: OnceLock<()> = OnceLock::new();
 
 fn ensure_crypto_provider() {
     CRYPTO_PROVIDER.get_or_init(|| {
-        rustls::crypto::ring::default_provider()
+        Arc::unwrap_or_clone(pqc_kx::crypto_provider(CryptoPolicy::Hybrid))
             .install_default()
             .ok();
     });
@@ -39,12 +42,14 @@ pub(crate) fn build_endpoint(
     expected_pubkeys: PinningSnapshotHandle,
     keepalive: Duration,
     idle_timeout: Duration,
+    crypto_policy: CryptoPolicy,
 ) -> Result<(
     quinn::Endpoint,
     broadcast::Sender<Arc<Envelope>>,
     broadcast::Sender<PairRequest>,
 )> {
     ensure_crypto_provider();
+    let provider = pqc_kx::crypto_provider(crypto_policy);
 
     let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
 
@@ -64,7 +69,9 @@ pub(crate) fn build_endpoint(
 
     // Construct each PrivatePkcs8KeyDer right when consumed by rustls so
     // earlier errors cannot drop an unconsumed DER copy.
-    let mut rustls_server = rustls::ServerConfig::builder()
+    let mut rustls_server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("failed to configure TLS 1.3 server protocol version")?
         .with_client_cert_verifier(Arc::new(mtls_verifier))
         .with_single_cert(
             cert_chain.clone(),
@@ -84,7 +91,8 @@ pub(crate) fn build_endpoint(
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
-    let client_config = build_client_config(cert_chain, cert, verifier_state, transport_config)?;
+    let client_config =
+        build_client_config(provider, cert_chain, cert, verifier_state, transport_config)?;
     endpoint.set_default_client_config(client_config);
 
     let (inbound_tx, _) = broadcast::channel(512);
@@ -106,12 +114,15 @@ fn build_transport_config(
 }
 
 fn build_client_config(
+    provider: Arc<rustls::crypto::CryptoProvider>,
     cert_chain: Vec<CertificateDer<'static>>,
     cert: &QuicCertificate,
     verifier_state: PeerVerifierState,
     transport_config: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig> {
-    let mut rustls_client = rustls::ClientConfig::builder()
+    let mut rustls_client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("failed to configure TLS 1.3 client protocol version")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
             state: verifier_state,

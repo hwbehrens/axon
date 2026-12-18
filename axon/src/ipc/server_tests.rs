@@ -328,6 +328,7 @@ async fn reply_to_a_full_queue_disconnects_without_stalling_the_control_loop() {
         peers_connected: 0,
         messages_sent: 0,
         messages_received: 0,
+        crypto_policy: None,
         req_id: None,
     };
     // The old implementation awaited queue capacity for up to 2 seconds,

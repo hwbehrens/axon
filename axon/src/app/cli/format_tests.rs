@@ -55,10 +55,12 @@ fn status_renderer_outputs_key_lines() {
         peers_connected: 2,
         messages_sent: 10,
         messages_received: 4,
+        crypto_policy: Some("hybrid".to_string()),
     });
 
     assert!(output.contains("Uptime: 7s"));
     assert!(output.contains("Peers Connected: 2"));
+    assert!(output.contains("Crypto Policy: hybrid"));
 }
 
 #[test]

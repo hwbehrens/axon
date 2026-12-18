@@ -67,6 +67,7 @@ impl PausedDaemon {
                 DaemonOptions {
                     port: Some(port),
                     disable_mdns: true,
+                    pqc_only: false,
                     axon_root: Some(paths.root.clone()),
                     cancel: Some(cancel.clone()),
                     max_inflight_sends: None,

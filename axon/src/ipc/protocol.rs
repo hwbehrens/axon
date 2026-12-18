@@ -411,6 +411,8 @@ pub enum DaemonReply {
         messages_sent: u64,
         messages_received: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
+        crypto_policy: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     Whoami {

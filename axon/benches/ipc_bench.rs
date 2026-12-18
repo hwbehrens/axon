@@ -128,6 +128,7 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
         peers_connected: 2,
         messages_sent: 10,
         messages_received: 5,
+        crypto_policy: None,
         req_id: Some("req-4".to_string()),
     };
     group.bench_function("status", |b| {

@@ -256,6 +256,7 @@ fn spawn_with_budget(
         run_daemon(DaemonOptions {
             port: Some(port),
             disable_mdns: true,
+            pqc_only: false,
             axon_root: Some(root_path),
             cancel: Some(task_cancel),
             max_inflight_sends,

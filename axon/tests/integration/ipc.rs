@@ -73,6 +73,7 @@ async fn ipc_status_roundtrip() {
                 peers_connected: 2,
                 messages_sent: 10,
                 messages_received: 5,
+                crypto_policy: None,
                 req_id: None,
             },
         )
@@ -120,6 +121,7 @@ async fn ipc_multiple_commands_sequential() {
                     peers_connected: 0,
                     messages_sent: 0,
                     messages_received: 0,
+                    crypto_policy: None,
                     req_id: None,
                 },
             )

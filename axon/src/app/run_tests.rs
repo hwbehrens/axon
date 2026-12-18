@@ -162,3 +162,21 @@ fn build_log_filter_honors_rust_log_directives_and_cli_verbosity() {
     let fallback = build_log_filter(1, false, Some("not===valid"));
     assert_eq!(fallback.default_level(), Some(LevelFilter::DEBUG));
 }
+
+#[test]
+fn daemon_pqc_only_flag_parses() {
+    let default = Cli::try_parse_from(["axon", "daemon"]).expect("default daemon");
+    assert!(matches!(
+        default.command,
+        Commands::Daemon {
+            pqc_only: false,
+            ..
+        }
+    ));
+
+    let strict = Cli::try_parse_from(["axon", "daemon", "--pqc-only"]).expect("pqc-only daemon");
+    assert!(matches!(
+        strict.command,
+        Commands::Daemon { pqc_only: true, .. }
+    ));
+}

@@ -62,6 +62,7 @@ fn new_endpoint(node: &TestNode) -> quinn::Endpoint {
         node.directory.pinning_snapshot(),
         Duration::from_secs(5),
         Duration::from_secs(30),
+        crate::config::CryptoPolicy::Hybrid,
     )
     .expect("endpoint");
     endpoint

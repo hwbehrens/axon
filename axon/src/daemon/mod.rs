@@ -31,7 +31,7 @@ pub use lockfile::{
     MAX_LOCK_PID_BYTES, path_refers_to_same_file, pid_is_alive, try_lock_exclusive,
 };
 
-use crate::config::{AxonPaths, Config};
+use crate::config::{AxonPaths, Config, CryptoPolicy};
 use crate::discovery::{DiscoveryEvent, MdnsAdvertisement, run_mdns_discovery};
 use crate::identity::Identity;
 use crate::ipc::{IpcServer, IpcServerConfig};
@@ -59,6 +59,7 @@ const PEER_EDIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct DaemonOptions {
     pub port: Option<u16>,
     pub disable_mdns: bool,
+    pub pqc_only: bool,
     pub axon_root: Option<PathBuf>,
     pub cancel: Option<CancellationToken>,
     /// Overrides MAX_INFLIGHT_SENDS; intended for tests that need a small,
@@ -107,6 +108,7 @@ async fn run_daemon_inner(
     let daemon_lock = DaemonLock::acquire(&paths.daemon_lock)?;
     let config = Config::load(&paths.config).await?;
     let port = config.effective_port(opts.port);
+    let crypto_policy = config.effective_crypto_policy(opts.pqc_only);
     let identity = Identity::load_or_generate(&paths)?;
     let local_agent_id = AgentId::parse(identity.agent_id())?;
     if crate::message::now_millis() == 0 {
@@ -124,10 +126,24 @@ async fn run_daemon_inner(
     .await?;
     let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, start).await?;
     let broker = RequestBroker::new(local_agent_id.clone());
-    let transport = bind_transport(port, &identity, &cancel, &ipc, &broker, &directory).await?;
+    let transport = bind_transport(
+        port,
+        crypto_policy,
+        &identity,
+        &cancel,
+        &ipc,
+        &broker,
+        &directory,
+    )
+    .await?;
 
     let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
-    info!(agent_id = %local_agent_id, port = bound_port, "starting AXON daemon");
+    info!(
+        agent_id = %local_agent_id,
+        port = bound_port,
+        crypto_policy = %crypto_policy,
+        "starting AXON daemon"
+    );
 
     let (discovery_rx, mut tasks) = spawn_background_tasks(
         &opts,
@@ -214,31 +230,62 @@ async fn bind_ipc(
     IpcServer::bind(paths.socket.clone(), MAX_IPC_CLIENTS, ipc_config).await
 }
 
+struct TransportBindParams<'a> {
+    port: u16,
+    crypto_policy: CryptoPolicy,
+    identity: &'a Identity,
+    cancel: &'a CancellationToken,
+    ipc: &'a IpcServer,
+    broker: &'a RequestBroker,
+    directory: &'a PeerDirectory,
+}
+
 async fn bind_transport(
     port: u16,
+    crypto_policy: CryptoPolicy,
     identity: &Identity,
     cancel: &CancellationToken,
     ipc: &IpcServer,
     broker: &RequestBroker,
     directory: &PeerDirectory,
 ) -> Result<ConnectionManager> {
-    let response_handler = make_response_handler(ipc.clone(), broker.clone());
-    let bind_addr = format!("0.0.0.0:{port}")
+    bind_transport_inner(TransportBindParams {
+        port,
+        crypto_policy,
+        identity,
+        cancel,
+        ipc,
+        broker,
+        directory,
+    })
+    .await
+}
+
+async fn bind_transport_inner(params: TransportBindParams<'_>) -> Result<ConnectionManager> {
+    let response_handler = make_response_handler(params.ipc.clone(), params.broker.clone());
+    let bind_addr = format!("0.0.0.0:{}", params.port)
         .parse()
         .context("invalid QUIC bind address")?;
     let config = TransportConfig {
-        cancel: cancel.clone(),
+        cancel: params.cancel.clone(),
         max_connections: MAX_CONNECTIONS,
         keepalive: KEEPALIVE,
         idle_timeout: IDLE_TIMEOUT,
         response_handler: Some(response_handler),
         inbound_read_timeout: INBOUND_READ_TIMEOUT,
+        crypto_policy: params.crypto_policy,
     };
-    match ConnectionManager::bind_cancellable(bind_addr, identity, directory.clone(), config).await
+    match ConnectionManager::bind_cancellable(
+        bind_addr,
+        params.identity,
+        params.directory.clone(),
+        config,
+    )
+    .await
     {
         Ok(transport) => Ok(transport),
         Err(error) => {
-            if let Err(cleanup_error) = ipc.shutdown().await {
+            if let Err(cleanup_error) = params.ipc.shutdown().await {
                 warn!(error = %cleanup_error, "failed cleaning IPC after transport startup error");
             }
             Err(error)

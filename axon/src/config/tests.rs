@@ -75,6 +75,7 @@ fn persisted_config_validate_accepts_defaults_and_boundaries() {
         name: Some("alice".to_string()),
         port: Some(1),
         advertise_addr: Some("alice.local:7100".to_string()),
+        crypto_policy: None,
     }
     .validate()
     .expect("boundary values");
@@ -89,6 +90,7 @@ async fn save_persisted_config_replaces_atomically_and_leaves_no_temp_files() {
         name: Some("new".to_string()),
         port: Some(7200),
         advertise_addr: None,
+        crypto_policy: None,
     };
 
     save_persisted_config(&path, &replacement)
@@ -162,6 +164,7 @@ async fn yaml_semantics_that_changed_with_the_parser_swap() {
         name: Some("alice".to_string()),
         port: Some(7200),
         advertise_addr: None,
+        crypto_policy: None,
     };
     let port_7200 = PersistedConfig {
         port: Some(7200),
@@ -213,6 +216,7 @@ async fn persisted_config_roundtrips() {
         name: Some("alice".to_string()),
         port: Some(7200),
         advertise_addr: Some("alice.local:7200".to_string()),
+        crypto_policy: None,
     };
 
     save_persisted_config(&path, &expected)
@@ -330,6 +334,7 @@ fn persisted_config_validate_rejects_invalid_advertise_addr() {
         name: None,
         port: None,
         advertise_addr: Some("not-a-valid-locator".to_string()),
+        crypto_policy: None,
     };
     assert!(bad.validate().is_err());
 
@@ -337,6 +342,7 @@ fn persisted_config_validate_rejects_invalid_advertise_addr() {
         name: None,
         port: None,
         advertise_addr: Some("127.0.0.1:0".to_string()),
+        crypto_policy: None,
     };
     assert!(port_zero.validate().is_err());
 
@@ -344,6 +350,7 @@ fn persisted_config_validate_rejects_invalid_advertise_addr() {
         name: None,
         port: None,
         advertise_addr: Some("alice.tailnet:7100".to_string()),
+        crypto_policy: None,
     };
     assert!(valid.validate().is_ok());
 }

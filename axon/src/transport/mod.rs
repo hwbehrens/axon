@@ -23,6 +23,7 @@ mod connection;
 mod connection_registry;
 mod dialer;
 mod epochs;
+mod pqc_kx;
 mod quic_transport;
 mod reconnect;
 mod tls;
