@@ -8,6 +8,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::line_reader::{ReadLineOutcome, read_bounded_line};
 use super::protocol::{
     CommandEvent, IpcCommand, IpcErrorCode, MAX_IPC_LINE_LENGTH, MAX_REQ_ID_BYTES, error_reply_line,
 };
@@ -110,97 +111,69 @@ pub(super) async fn handle_client(
     });
 
     let mut reader = BufReader::new(read_half);
-    let mut buf = Vec::with_capacity(MAX_IPC_LINE_LENGTH + 1);
+    let mut buf = Vec::with_capacity(MAX_IPC_LINE_LENGTH);
     let mut writer_close_mode = WriterCloseMode::Immediate;
     loop {
         if cancel.is_cancelled() {
             break;
         }
-        buf.clear();
-        let mut found_newline = false;
-        let mut exceeded = false;
-
-        loop {
-            let available = tokio::select! {
-                _ = cancel.cancelled() => break,
-                read_result = reader.fill_buf() => read_result.context("failed reading IPC")?,
-            };
-            if available.is_empty() {
-                break; // EOF
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = read_bounded_line(&mut reader, &mut buf, MAX_IPC_LINE_LENGTH) => {
+                result.context("failed reading IPC")?
             }
+        };
 
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let needed = pos;
-                // Spec counts the trailing newline in the 65,536-byte bound.
-                if buf.len() + needed + 1 > MAX_IPC_LINE_LENGTH {
-                    exceeded = true;
-                    reader.consume(pos + 1);
-                    break;
+        match outcome {
+            ReadLineOutcome::TooLarge { newline_consumed } => {
+                if try_queue_error(&out_tx, IpcErrorCode::CommandTooLarge, None) {
+                    writer_close_mode = WriterCloseMode::FlushQueued;
                 }
-                buf.extend_from_slice(&available[..pos]);
-                reader.consume(pos + 1);
-                found_newline = true;
-                break;
-            } else {
-                let len = available.len();
-                // Reserve one byte for the newline that must eventually end
-                // the line (spec: 65,536 bytes including the newline).
-                if buf.len() + len + 1 > MAX_IPC_LINE_LENGTH {
-                    exceeded = true;
-                    reader.consume(len);
-                    break;
-                }
-                buf.extend_from_slice(available);
-                reader.consume(len);
-            }
-        }
-
-        if exceeded {
-            if try_queue_error(&out_tx, IpcErrorCode::CommandTooLarge, None) {
-                writer_close_mode = WriterCloseMode::FlushQueued;
-            }
-            // Drain the remainder of the overlong line (bounded in bytes and
-            // in time, and interruptible by cancellation) before closing:
-            // closing with unread inbound data sends RST, which would
-            // discard the queued error reply before the client can read it.
-            let mut drained = 0usize;
-            let deadline =
-                tokio::time::sleep_until(tokio::time::Instant::now() + IPC_OVERLONG_DRAIN_TIMEOUT);
-            tokio::pin!(deadline);
-            loop {
-                let available_len = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = &mut deadline => {
-                        tracing::warn!(client_id, "timed out draining overlong IPC line");
-                        break;
-                    }
-                    read_result = reader.fill_buf() => match read_result {
-                        Ok([]) => break, // EOF
-                        Ok(chunk) => {
-                            let newline = chunk.iter().position(|&b| b == b'\n');
-                            match newline {
-                                Some(pos) => {
-                                    reader.consume(pos + 1);
-                                    break;
-                                }
-                                None => chunk.len(),
+                if !newline_consumed {
+                    // Drain the remainder of the overlong line (bounded in
+                    // bytes and in time, and interruptible by cancellation)
+                    // before closing: closing with unread inbound data sends
+                    // RST, which would discard the queued error reply before
+                    // the client can read it.
+                    let mut drained = 0usize;
+                    let deadline = tokio::time::sleep_until(
+                        tokio::time::Instant::now() + IPC_OVERLONG_DRAIN_TIMEOUT,
+                    );
+                    tokio::pin!(deadline);
+                    loop {
+                        let available_len = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = &mut deadline => {
+                                tracing::warn!(client_id, "timed out draining overlong IPC line");
+                                break;
                             }
+                            read_result = reader.fill_buf() => match read_result {
+                                Ok([]) => break, // EOF
+                                Ok(chunk) => {
+                                    let newline = chunk.iter().position(|&b| b == b'\n');
+                                    match newline {
+                                        Some(pos) => {
+                                            reader.consume(pos + 1);
+                                            break;
+                                        }
+                                        None => chunk.len(),
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        };
+                        drained += available_len;
+                        reader.consume(available_len);
+                        if drained > MAX_IPC_LINE_LENGTH {
+                            // Hostile never-terminated stream: stop reading.
+                            break;
                         }
-                        Err(_) => break,
                     }
-                };
-                drained += available_len;
-                reader.consume(available_len);
-                if drained > MAX_IPC_LINE_LENGTH {
-                    // Hostile never-terminated stream: stop reading.
-                    break;
                 }
+                break; // Close connection — command boundary was restored above
             }
-            break; // Close connection — command boundary was restored above
-        }
-
-        if !found_newline {
-            break; // EOF
+            ReadLineOutcome::Eof | ReadLineOutcome::IncompleteEof => break,
+            ReadLineOutcome::Line => {}
         }
         let line = match std::str::from_utf8(&buf) {
             Ok(s) => s,

@@ -8,6 +8,8 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+mod malformed_ipc;
+
 const VALID_AGENT_ID: &str = "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const VALID_AGENT_ID_UPPER: &str = "ED25519.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -209,8 +211,14 @@ fn notify_default_sends_literal_string_payload() {
 fn uppercase_agent_id_is_canonicalized_before_request() {
     let bin = axon_bin();
     let root = tempdir().expect("tempdir");
-    let Some(server) = require_socket_server(root.path(), json!({"ok": true, "msg_id": "x"}))
-    else {
+    let Some(server) = require_socket_server(
+        root.path(),
+        json!({
+            "ok": true,
+            "msg_id": "x",
+            "response": {"kind": "response", "payload": {"ok": true}}
+        }),
+    ) else {
         return;
     };
 

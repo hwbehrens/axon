@@ -295,3 +295,62 @@ fn peers_summary_omits_absent_services() {
     let value = serde_json::to_value(&summary).expect("serialize");
     assert_eq!(value["services"], serde_json::json!(["cargo_test"]));
 }
+
+/// Independent literal-JSON drift pin (spec/IPC.md §4): serializing the
+/// shared `IpcCommand` enum must emit the exact wire shape documented in the
+/// spec, omitting absent optional fields.
+#[test]
+fn ipc_command_serializes_to_spec_wire_shapes() {
+    let peer = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
+
+    assert_eq!(
+        serde_json::to_value(IpcCommand::Status { req_id: None }).unwrap(),
+        serde_json::from_str::<serde_json::Value>(r#"{"cmd":"status"}"#).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(IpcCommand::Peers { req_id: None }).unwrap(),
+        serde_json::from_str::<serde_json::Value>(r#"{"cmd":"peers"}"#).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(IpcCommand::Whoami { req_id: None }).unwrap(),
+        serde_json::from_str::<serde_json::Value>(r#"{"cmd":"whoami"}"#).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(IpcCommand::AddPeer {
+            agent_id: Some(peer.clone()),
+            token: None,
+            req_id: None,
+        })
+        .unwrap(),
+        serde_json::from_str::<serde_json::Value>(
+            r#"{"cmd":"add_peer","agent_id":"ed25519.0123456789abcdef0123456789abcdef"}"#
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(IpcCommand::RemovePeer {
+            agent_id: peer.clone(),
+            req_id: None,
+        })
+        .unwrap(),
+        serde_json::from_str::<serde_json::Value>(
+            r#"{"cmd":"remove_peer","agent_id":"ed25519.0123456789abcdef0123456789abcdef"}"#
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(IpcCommand::Send {
+            to: peer,
+            kind: IpcSendKind::Request,
+            payload: json!({"message": "hi"}),
+            timeout_secs: Some(7),
+            ref_id: None,
+            req_id: None,
+        })
+        .unwrap(),
+        serde_json::from_str::<serde_json::Value>(
+            r#"{"cmd":"send","to":"ed25519.0123456789abcdef0123456789abcdef","kind":"request","payload":{"message":"hi"},"timeout_secs":7}"#
+        )
+        .unwrap()
+    );
+}

@@ -105,51 +105,51 @@ impl IpcReplyKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Send {
         to: AgentId,
         kind: IpcSendKind,
         payload: Value,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
-        #[serde(default, rename = "ref")]
+        #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
         ref_id: Option<Uuid>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     Peers {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     Status {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     Whoami {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     AddPeer {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<AgentId>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     RemovePeer {
         agent_id: AgentId,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     WhoCan {
         /// Case-insensitive substring matched against service ids and
         /// descriptions. Absent/empty lists every reachable service.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     Serve {
@@ -157,9 +157,9 @@ pub enum IpcCommand {
         /// The daemon answers inbound `describe` requests from it without
         /// waking this client. Validated at parse time and size-bounded at
         /// dispatch time (spec/IPC.md §4.7).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         manifest: Option<Manifest>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
     Reply {
@@ -168,11 +168,11 @@ pub enum IpcCommand {
         /// delivered with the request event). Optional: when omitted and the
         /// request ID matches several peer-scoped pending requests, the reply
         /// is rejected as ambiguous instead of hitting an arbitrary peer.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         peer: Option<AgentId>,
         kind: IpcReplyKind,
         payload: Value,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
 }
