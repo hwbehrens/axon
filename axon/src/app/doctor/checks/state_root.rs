@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
@@ -14,35 +15,39 @@ pub(in crate::app::doctor) fn check_state_root(
     args: &DoctorArgs,
     report: &mut DoctorReport,
 ) -> Result<bool> {
-    if !paths.root.exists() {
-        if args.fix {
-            paths.ensure_root_exists()?;
-            report.add_fix(
-                "state_root_create",
-                format!("created {}", paths.root.display()),
-            );
-            report.add_check(
-                "state_root",
-                true,
-                true,
-                format!("state root created at {}", paths.root.display()),
-            );
-        } else {
-            report.add_check(
-                "state_root",
-                false,
-                true,
-                format!(
-                    "state root does not exist: {} (run `axon doctor --fix` to create)",
-                    paths.root.display()
-                ),
-            );
+    let meta = match fs::symlink_metadata(&paths.root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if args.fix {
+                paths.ensure_root_exists()?;
+                report.add_fix(
+                    "state_root_create",
+                    format!("created {}", paths.root.display()),
+                );
+                report.add_check(
+                    "state_root",
+                    true,
+                    true,
+                    format!("state root created at {}", paths.root.display()),
+                );
+            } else {
+                report.add_check(
+                    "state_root",
+                    false,
+                    true,
+                    format!(
+                        "state root does not exist: {} (run `axon doctor --fix` to create)",
+                        paths.root.display()
+                    ),
+                );
+            }
+            return Ok(true);
         }
-        return Ok(true);
-    }
-
-    let meta = fs::symlink_metadata(&paths.root)
-        .with_context(|| format!("failed to read metadata: {}", paths.root.display()))?;
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read metadata: {}", paths.root.display()));
+        }
+    };
     if meta.file_type().is_symlink() {
         report.add_check(
             "state_root",

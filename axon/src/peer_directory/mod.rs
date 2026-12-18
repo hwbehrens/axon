@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::{Mutex as SaveMutex, RwLock};
 use tokio::task::JoinHandle;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 use crate::message::AgentId;
@@ -48,6 +49,9 @@ pub struct PeerDirectory {
     /// strictly gate -> state lock; no path takes a state lock and then the
     /// gate. Disk I/O still never runs under the state lock itself.
     save_lock: Arc<SaveMutex<()>>,
+    /// Tracks detached persistence workers so daemon shutdown can verify no
+    /// `save_sync` rename is still active before releasing `daemon.pid`.
+    persist_tasks: TaskTracker,
 }
 
 impl PeerDirectory {
@@ -79,6 +83,7 @@ impl PeerDirectory {
             pins,
             store,
             save_lock: Arc::new(SaveMutex::new(())),
+            persist_tasks: TaskTracker::new(),
         })
     }
 
@@ -170,8 +175,9 @@ impl PeerDirectory {
 
     pub async fn remove_observation(&self, id: &ObservationId) {
         let mut state = self.state.write().await;
-        state.remove_observation(id);
-        state.recompute_conflicts();
+        if state.remove_observation(id).is_some() {
+            state.recompute_conflicts();
+        }
     }
 
     pub async fn expire_observations(&self, now: Instant, ttl: Duration) -> Vec<AgentId> {
@@ -186,6 +192,9 @@ impl PeerDirectory {
             })
             .cloned()
             .collect();
+        if expired.is_empty() {
+            return Vec::new();
+        }
         let mut removed_candidates = Vec::new();
         for id in expired {
             if let Some(agent_id) = state.remove_observation(&id)
@@ -307,6 +316,16 @@ impl PeerDirectory {
         })?
     }
 
+    /// Wait up to `timeout` for all currently tracked persistence tasks
+    /// (`PeerStore::save`) to finish. Returns `true` when zero persistence
+    /// tasks remain active; `false` if a disk save is still in flight.
+    pub(crate) async fn wait_pending_saves(&self, timeout: Duration) -> bool {
+        self.persist_tasks.close();
+        tokio::time::timeout(timeout, self.persist_tasks.wait())
+            .await
+            .is_ok()
+    }
+
     /// Spawn the transaction worker without awaiting it (exposed for tests
     /// verifying that detached commits complete).
     fn spawn_persistent_edit<T>(
@@ -317,7 +336,7 @@ impl PeerDirectory {
         T: Send + 'static,
     {
         let directory = self.clone();
-        tokio::spawn(async move {
+        self.persist_tasks.spawn(async move {
             let result = directory.run_persistent_edit(build).await;
             if let Err(err) = &result {
                 debug!(error = %err, "peer-directory persistent edit did not commit");
@@ -341,9 +360,12 @@ impl PeerDirectory {
             let state = self.state.read().await;
             build(&state)?
         };
-        // Pure idempotent no-ops skip disk I/O, write-lock acquisition, and
-        // pin-snapshot churn altogether.
-        let (Some(stored_peers), Some(apply)) = (plan.stored_peers, plan.apply) else {
+        let PersistMutation::Commit {
+            stored_peers,
+            apply,
+        } = plan.mutation
+        else {
+            // Pure idempotent no-op: skip disk I/O, write lock, and pin churn.
             return Ok(plan.value);
         };
         let durable = self
@@ -366,16 +388,21 @@ impl PeerDirectory {
     }
 }
 
-/// Validated persistent edit built against a read snapshot of directory state:
-/// `stored_peers` is the exact sorted persistent view to serialize (without
-/// cloning candidates or observations), and `apply` puts the delta onto live
-/// state so concurrent ephemeral observations are never clobbered. Both are
-/// `None` for idempotent no-op edits.
 type StateDelta = Box<dyn FnOnce(&mut DirectoryState) + Send>;
 
+enum PersistMutation {
+    NoOp,
+    Commit {
+        stored_peers: Vec<StoredPeer>,
+        apply: StateDelta,
+    },
+}
+
+/// Validated persistent edit built against a read snapshot of directory state:
+/// either a pure `NoOp` or a `Commit` carrying the exact sorted `stored_peers`
+/// to write and the delta to apply onto live state.
 struct PersistPlan<T> {
-    stored_peers: Option<Vec<StoredPeer>>,
-    apply: Option<StateDelta>,
+    mutation: PersistMutation,
     value: T,
 }
 
@@ -388,8 +415,7 @@ fn enroll_candidate_plan(
 ) -> Result<PersistPlan<PeerIdentity>, DirectoryError> {
     if let Some(peer) = current.enrolled.get(agent_id) {
         return Ok(PersistPlan {
-            stored_peers: None,
-            apply: None,
+            mutation: PersistMutation::NoOp,
             value: peer.identity.clone(),
         });
     }
@@ -412,22 +438,24 @@ fn enroll_candidate_plan(
 
     let (apply_agent_id, apply_identity) = (agent_id.clone(), identity.clone());
     Ok(PersistPlan {
-        stored_peers: Some(stored_peers),
-        apply: Some(Box::new(move |state| {
-            let observations = state
-                .candidates
-                .remove(&apply_agent_id)
-                .map(|candidate| candidate.observations)
-                .unwrap_or_default();
-            state.enrolled.insert(
-                apply_agent_id,
-                EnrolledPeer {
-                    identity: apply_identity,
-                    locators: BTreeSet::new(),
-                    observations,
-                },
-            );
-        })),
+        mutation: PersistMutation::Commit {
+            stored_peers,
+            apply: Box::new(move |state| {
+                let observations = state
+                    .candidates
+                    .remove(&apply_agent_id)
+                    .map(|candidate| candidate.observations)
+                    .unwrap_or_default();
+                state.enrolled.insert(
+                    apply_agent_id,
+                    EnrolledPeer {
+                        identity: apply_identity,
+                        locators: BTreeSet::new(),
+                        observations,
+                    },
+                );
+            }),
+        },
         value: identity,
     })
 }
@@ -448,8 +476,7 @@ fn enroll_plan(
         }
         if merged.len() == before_len {
             return Ok(PersistPlan {
-                stored_peers: None,
-                apply: None,
+                mutation: PersistMutation::NoOp,
                 value: existing.identity.clone(),
             });
         }
@@ -468,12 +495,14 @@ fn enroll_plan(
             .collect();
         let (apply_agent_id, apply_locators) = (agent_id.clone(), locators.to_vec());
         return Ok(PersistPlan {
-            stored_peers: Some(stored_peers),
-            apply: Some(Box::new(move |state| {
-                if let Some(peer) = state.enrolled.get_mut(&apply_agent_id) {
-                    peer.locators.extend(apply_locators);
-                }
-            })),
+            mutation: PersistMutation::Commit {
+                stored_peers,
+                apply: Box::new(move |state| {
+                    if let Some(peer) = state.enrolled.get_mut(&apply_agent_id) {
+                        peer.locators.extend(apply_locators);
+                    }
+                }),
+            },
             value: existing.identity.clone(),
         });
     }
@@ -495,22 +524,24 @@ fn enroll_plan(
 
     let (apply_agent_id, apply_identity) = (agent_id.clone(), identity.clone());
     Ok(PersistPlan {
-        stored_peers: Some(stored_peers),
-        apply: Some(Box::new(move |state| {
-            let observations = state
-                .candidates
-                .remove(&apply_agent_id)
-                .map(|candidate| candidate.observations)
-                .unwrap_or_default();
-            state.enrolled.insert(
-                apply_agent_id,
-                EnrolledPeer {
-                    identity: apply_identity,
-                    locators: unique_locators,
-                    observations,
-                },
-            );
-        })),
+        mutation: PersistMutation::Commit {
+            stored_peers,
+            apply: Box::new(move |state| {
+                let observations = state
+                    .candidates
+                    .remove(&apply_agent_id)
+                    .map(|candidate| candidate.observations)
+                    .unwrap_or_default();
+                state.enrolled.insert(
+                    apply_agent_id,
+                    EnrolledPeer {
+                        identity: apply_identity,
+                        locators: unique_locators,
+                        observations,
+                    },
+                );
+            }),
+        },
         value: identity.clone(),
     })
 }
@@ -541,15 +572,17 @@ fn remove_peer_plan(
 
     let apply_agent_id = agent_id.clone();
     Ok(PersistPlan {
-        stored_peers: Some(stored_peers),
-        apply: Some(Box::new(move |state| {
-            if let Some(record) = state.enrolled.remove(&apply_agent_id) {
-                for observation_id in record.observations.keys() {
-                    state.observation_index.remove(observation_id);
+        mutation: PersistMutation::Commit {
+            stored_peers,
+            apply: Box::new(move |state| {
+                if let Some(record) = state.enrolled.remove(&apply_agent_id) {
+                    for observation_id in record.observations.keys() {
+                        state.observation_index.remove(observation_id);
+                    }
                 }
-            }
-            state.recompute_conflicts();
-        })),
+                state.recompute_conflicts();
+            }),
+        },
         value: removed.identity.clone(),
     })
 }

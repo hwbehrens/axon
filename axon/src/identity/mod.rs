@@ -45,17 +45,7 @@ impl Identity {
 
         let verifying = signing_key.verifying_key();
         let pubkey_b64 = STANDARD.encode(verifying.to_bytes());
-        let pub_matches = fs::read_to_string(&paths.identity_pub)
-            .ok()
-            .is_some_and(|existing| existing == pubkey_b64);
-        if !pub_matches {
-            fs::write(&paths.identity_pub, &pubkey_b64).with_context(|| {
-                format!(
-                    "failed to write public key: {}",
-                    paths.identity_pub.display()
-                )
-            })?;
-        }
+        sync_public_key_file(&paths.identity_pub, &pubkey_b64)?;
 
         let agent_id = derive_agent_id(&verifying);
 
@@ -131,20 +121,16 @@ pub enum IdentityKeyStatus {
 /// symlinks, FIFOs, devices, and oversized files before reading; wiping key
 /// bytes in memory on drop).
 pub fn inspect_identity_key(path: &Path) -> Result<IdentityKeyStatus> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(IdentityKeyStatus::Missing),
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+    let file = match open_regular_key_file(path)? {
+        KeyFileOpen::Missing => return Ok(IdentityKeyStatus::Missing),
+        KeyFileOpen::NonRegular => {
+            return Ok(IdentityKeyStatus::Invalid(format!(
+                "identity.key is not a regular file: {}",
+                path.display()
+            )));
         }
+        KeyFileOpen::Opened(file) => file,
     };
-    if !meta.file_type().is_file() {
-        return Ok(IdentityKeyStatus::Invalid(format!(
-            "identity.key is not a regular file: {}",
-            path.display()
-        )));
-    }
-    let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
     let mut raw = Zeroizing::new(Vec::new());
     file.take(MAX_IDENTITY_KEY_BYTES as u64 + 1)
         .read_to_end(&mut raw)
@@ -165,32 +151,58 @@ pub fn inspect_identity_key(path: &Path) -> Result<IdentityKeyStatus> {
     }
 }
 
-/// Load the existing signing key, or `None` when `identity.key` is absent
-/// (first run, which generates and persists a new key).
-///
-/// The path itself is inspected with `symlink_metadata`, so symlinks, FIFOs,
-/// devices, and directories are refused rather than followed or opened (an
-/// `open` on a FIFO with no writer would block startup forever). The encoded
-/// key is read through a bounded `take` into a `Zeroizing` buffer so oversized
-/// input is rejected before decoding and key bytes are wiped on drop.
-fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+enum KeyFileOpen {
+    Missing,
+    NonRegular,
+    Opened(File),
+}
+
+/// Open an existing `identity.key` without symlink/FIFO TOCTOU races using
+/// `O_NOFOLLOW | O_NONBLOCK` and post-open `fstat` verification.
+fn open_regular_key_file(path: &Path) -> Result<KeyFileOpen> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => return Ok(KeyFileOpen::NonRegular),
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(KeyFileOpen::Missing),
         Err(err) => {
             return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
         }
-    };
-    if !meta.file_type().is_file() {
-        anyhow::bail!(
-            "refusing to load non-regular identity.key file: {}. \
-             Remove identity.key and identity.pub from this root to re-initialize identity.",
-            path.display()
-        );
     }
-    enforce_private_key_permissions(path)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(KeyFileOpen::Missing),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(KeyFileOpen::NonRegular),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Ok(KeyFileOpen::NonRegular);
+    }
+    Ok(KeyFileOpen::Opened(file))
+}
 
-    let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
+    let file = match open_regular_key_file(path)? {
+        KeyFileOpen::Missing => return Ok(None),
+        KeyFileOpen::NonRegular => {
+            anyhow::bail!(
+                "refusing to load non-regular identity.key file: {}. \
+                 Remove identity.key and identity.pub from this root to re-initialize identity.",
+                path.display()
+            );
+        }
+        KeyFileOpen::Opened(file) => file,
+    };
+    // fchmod on the verified open descriptor: immune to symlink swap TOCTOU.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to set key permissions: {}", path.display()))?;
+
     let mut raw = Zeroizing::new(Vec::new());
     file.take(MAX_IDENTITY_KEY_BYTES as u64 + 1)
         .read_to_end(&mut raw)
@@ -213,6 +225,47 @@ fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
     })?;
     let seed = decode_seed_from_base64_text(text, path)?;
     Ok(Some(SigningKey::from_bytes(&seed)))
+}
+
+/// Ensure `identity.pub` holds `pubkey_b64` without following symlinks or
+/// blocking on FIFOs. Skips disk writes when already up to date.
+fn sync_public_key_file(path: &Path, pubkey_b64: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            anyhow::bail!(
+                "refusing to use non-regular identity.pub: {}",
+                path.display()
+            );
+        }
+        Ok(_) => {
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                && file.metadata().is_ok_and(|m| m.file_type().is_file())
+            {
+                let mut existing = String::new();
+                if file.take(256).read_to_string(&mut existing).is_ok() && existing == pubkey_b64 {
+                    return Ok(());
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("failed to write public key: {}", path.display()))?;
+    file.write_all(pubkey_b64.as_bytes())
+        .with_context(|| format!("failed to write public key: {}", path.display()))?;
+    Ok(())
 }
 
 fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<Zeroizing<[u8; 32]>> {
@@ -255,12 +308,6 @@ fn create_private_key_file(path: &Path) -> std::io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(path)
-}
-
-fn enforce_private_key_permissions(path: &Path) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to set key permissions: {}", path.display()))?;
-    Ok(())
 }
 
 /// PKCS#8 v2 (RFC 8410) wrapping of Ed25519 seed + public key.

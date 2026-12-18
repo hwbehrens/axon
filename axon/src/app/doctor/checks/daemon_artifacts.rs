@@ -22,7 +22,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use axon::config::AxonPaths;
-use axon::daemon::{path_refers_to_same_file, pid_is_alive, try_lock_exclusive};
+use axon::daemon::{
+    MAX_LOCK_PID_BYTES, path_refers_to_same_file, pid_is_alive, try_lock_exclusive,
+};
 
 use crate::app::doctor::{DoctorArgs, DoctorReport};
 
@@ -92,30 +94,35 @@ pub(in crate::app::doctor) fn check_daemon_artifacts(
         }
     }
 
-    if !paths.socket.exists() {
-        if daemon_running {
-            report.add_check(
-                "ipc_socket",
-                false,
-                false,
-                format!(
-                    "daemon appears running but socket is missing: {}",
-                    paths.socket.display()
-                ),
-            );
-        } else {
-            report.add_check(
-                "ipc_socket",
-                true,
-                false,
-                format!("socket not present ({})", paths.socket.display()),
-            );
+    let meta = match fs::symlink_metadata(&paths.socket) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if daemon_running {
+                report.add_check(
+                    "ipc_socket",
+                    false,
+                    false,
+                    format!(
+                        "daemon appears running but socket is missing: {}",
+                        paths.socket.display()
+                    ),
+                );
+            } else {
+                report.add_check(
+                    "ipc_socket",
+                    true,
+                    false,
+                    format!("socket not present ({})", paths.socket.display()),
+                );
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-
-    let meta = fs::symlink_metadata(&paths.socket)
-        .with_context(|| format!("failed to read socket metadata: {}", paths.socket.display()))?;
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read socket metadata: {}", paths.socket.display())
+            });
+        }
+    };
     if !meta.file_type().is_socket() {
         report.add_check(
             "ipc_socket",
@@ -305,11 +312,18 @@ fn held_message(published: &PidLine) -> String {
 }
 
 fn read_pid_line(file: &File) -> Result<PidLine> {
-    let mut raw = String::new();
-    let mut handle = file;
-    handle
-        .read_to_string(&mut raw)
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_LOCK_PID_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .context("failed to read daemon lock file")?;
+
+    if raw_bytes.len() as u64 > MAX_LOCK_PID_BYTES {
+        let preview = String::from_utf8_lossy(&raw_bytes[..MAX_LOCK_PID_BYTES as usize]);
+        return Ok(PidLine::Invalid(format!("{}...", preview.trim())));
+    }
+    let Ok(raw) = std::str::from_utf8(&raw_bytes) else {
+        return Ok(PidLine::Invalid("<non-utf8>".to_string()));
+    };
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {

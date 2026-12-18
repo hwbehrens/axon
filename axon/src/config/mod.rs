@@ -1,12 +1,17 @@
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+
+/// Hard read cap on `config.yaml`. The schema holds only three short scalar
+/// keys (`name`, `port`, `advertise_addr`), so 64 KiB leaves ample headroom
+/// for comments while refusing unbounded reads on corrupt or hostile files.
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct AxonPaths {
@@ -68,28 +73,37 @@ impl AxonPaths {
     }
 
     pub fn ensure_root_exists(&self) -> Result<()> {
-        if self.root.exists() {
-            let metadata = fs::symlink_metadata(&self.root)
-                .with_context(|| format!("failed to inspect AXON root: {}", self.root.display()))?;
-            if metadata.file_type().is_symlink() {
-                anyhow::bail!(
-                    "AXON root directory is a symlink: {}. Remove it and restart.",
-                    self.root.display()
-                );
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "AXON root directory is a symlink: {}. Remove it and restart.",
+                        self.root.display()
+                    );
+                }
+                if !metadata.file_type().is_dir() {
+                    anyhow::bail!(
+                        "AXON root path is not a directory: {}. Remove it and restart.",
+                        self.root.display()
+                    );
+                }
+                if metadata.permissions().mode() & 0o777 != 0o700 {
+                    warn!(
+                        root = %self.root.display(),
+                        "normalizing existing AXON root permissions to 0700"
+                    );
+                }
             }
-            // The state root holds identity and trust material, so an existing
-            // (including user-supplied) root is narrowed to owner-only mode.
-            // Surface the mutation instead of silently changing a directory
-            // the operator created.
-            if metadata.permissions().mode() & 0o777 != 0o700 {
-                warn!(
-                    root = %self.root.display(),
-                    "normalizing existing AXON root permissions to 0700"
-                );
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(&self.root).with_context(|| {
+                    format!("failed to create AXON root: {}", self.root.display())
+                })?;
             }
-        } else {
-            fs::create_dir_all(&self.root)
-                .with_context(|| format!("failed to create AXON root: {}", self.root.display()))?;
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect AXON root: {}", self.root.display())
+                });
+            }
         }
         fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("failed to secure AXON root: {}", self.root.display()))?;
@@ -168,13 +182,52 @@ impl PersistedConfig {
 }
 
 pub async fn load_persisted_config(path: &Path) -> Result<PersistedConfig> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            anyhow::bail!(
+                "refusing to load non-regular config file: {}",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(PersistedConfig::default()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect config: {}", path.display()));
+        }
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(PersistedConfig::default()),
         Err(err) => {
             return Err(err).with_context(|| format!("failed to read config: {}", path.display()));
         }
     };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect config: {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "refusing to load non-regular config file: {}",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read config: {}", path.display()))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        anyhow::bail!(
+            "config file {} exceeds the {MAX_CONFIG_BYTES}-byte maximum",
+            path.display()
+        );
+    }
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
     serde_saphyr::from_str(&raw).map_err(|err| {
         let message = format!("failed to parse config: {}: {err}", path.display());
         // Only mention the legacy `peers` migration path when that is actually

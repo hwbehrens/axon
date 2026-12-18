@@ -95,7 +95,18 @@ pub(in crate::daemon) async fn handle(
                 }
                 debug!(peer = %agent_id, "peer published no capability manifest");
             }
-            Ok(PullOutcome::Unreachable(agent_id)) => unreachable.push(agent_id.to_string()),
+            Ok(PullOutcome::Unreachable(agent_id, responding_id)) => {
+                // If a refresh failed over a still-live connection (e.g.
+                // malformed manifest payload or `manifest_too_large`), evict
+                // any expired cache entry on that connection so the peer is
+                // never reported in both `matches` and `unreachable`.
+                if let Some(conn_id) = responding_id
+                    && ctx.transport.connection_id(&agent_id).await == Some(conn_id)
+                {
+                    ctx.manifest_cache.remove_if_connection(&agent_id, conn_id);
+                }
+                unreachable.push(agent_id.to_string());
+            }
             Err(err) if err.is_panic() => warn!(error = %err, "capability pull task panicked"),
             Err(_) => {}
         }
@@ -151,7 +162,7 @@ enum PullOutcome {
     /// The peer answered but published no usable manifest (e.g. an explicit
     /// `no_manifest` error). Reported as "no services", not unreachable.
     Declined(AgentId, ConnectionId),
-    Unreachable(AgentId),
+    Unreachable(AgentId, Option<ConnectionId>),
 }
 
 async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
@@ -169,7 +180,7 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
         Ok((Some(response), responding_id)) => match response.kind {
             MessageKind::Response => match response.payload_as::<Manifest>() {
                 Ok(manifest) => PullOutcome::Manifest(agent_id.clone(), responding_id, manifest),
-                Err(_) => PullOutcome::Unreachable(agent_id.clone()),
+                Err(_) => PullOutcome::Unreachable(agent_id.clone(), Some(responding_id)),
             },
             MessageKind::Error => {
                 let code = response.payload_value().ok().and_then(|payload| {
@@ -182,12 +193,15 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
                     Some("no_manifest") | Some("unsupported_kind") => {
                         PullOutcome::Declined(agent_id.clone(), responding_id)
                     }
-                    _ => PullOutcome::Unreachable(agent_id.clone()),
+                    _ => PullOutcome::Unreachable(agent_id.clone(), Some(responding_id)),
                 }
             }
-            _ => PullOutcome::Unreachable(agent_id.clone()),
+            _ => PullOutcome::Unreachable(agent_id.clone(), Some(responding_id)),
         },
-        Ok((None, _)) | Err(_) => PullOutcome::Unreachable(agent_id.clone()),
+        Ok((None, responding_id)) => {
+            PullOutcome::Unreachable(agent_id.clone(), Some(responding_id))
+        }
+        Err(_) => PullOutcome::Unreachable(agent_id.clone(), None),
     }
 }
 

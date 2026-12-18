@@ -27,7 +27,9 @@ use commands::{Counters, DaemonContext};
 use event_loop::{EventLoopBudgets, EventLoopChannels};
 use handler_lifecycle::make_response_handler;
 use lockfile::DaemonLock;
-pub use lockfile::{path_refers_to_same_file, pid_is_alive, try_lock_exclusive};
+pub use lockfile::{
+    MAX_LOCK_PID_BYTES, path_refers_to_same_file, pid_is_alive, try_lock_exclusive,
+};
 
 use crate::config::{AxonPaths, Config};
 use crate::discovery::run_mdns_discovery;
@@ -210,10 +212,12 @@ async fn run_daemon_inner(
     cancel.cancel();
 
     // `event_loop::run` dropped `peer_edit_tx`, so the FIFO worker drains
-    // every accepted edit and revocation teardown before exiting. Join it
-    // before closing transport and releasing `daemon.pid`. On timeout, abort
-    // and await the worker so no detached task can keep mutating `peers.json`
-    // after `daemon.pid` is released.
+    // every accepted edit and revocation teardown before exiting. On timeout,
+    // aborting `peer_edit_worker` stops any queued follow-up edits from
+    // starting, and `directory.wait_pending_saves` checks whether an already-
+    // started `save_sync` blocking task is still in flight; if so, we do NOT
+    // release `daemon.pid` so the kernel retains the `flock` until this
+    // process actually exits and no successor can race the delayed rename.
     let mut edit_drain_error: Option<anyhow::Error> = None;
     match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut peer_edit_worker).await {
         Ok(Ok(())) => {}
@@ -230,6 +234,7 @@ async fn run_daemon_inner(
             ));
         }
     }
+    let saves_drained = directory.wait_pending_saves(Duration::from_secs(1)).await;
 
     transport.close_all().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -245,8 +250,15 @@ async fn run_daemon_inner(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     let cleanup_result = ipc.shutdown().await;
-    if let Err(err) = daemon_lock.release() {
-        warn!(error = %err, "failed to remove daemon lock file");
+    if saves_drained {
+        if let Err(err) = daemon_lock.release() {
+            warn!(error = %err, "failed to remove daemon lock file");
+        }
+    } else {
+        warn!(
+            "a peer-store save is still in flight during shutdown; keeping daemon.pid flock held until process exit"
+        );
+        std::mem::forget(daemon_lock);
     }
     cleanup_result?;
     if let Some(err) = edit_drain_error {

@@ -342,7 +342,7 @@ fn publish_pid(file: &File, path: &Path) -> Result<()> {
 }
 
 /// Maximum bytes read from `daemon.pid` when inspecting the diagnostic PID line.
-const MAX_LOCK_PID_BYTES: u64 = 64;
+pub const MAX_LOCK_PID_BYTES: u64 = 64;
 
 fn read_lock_pid_from_file(mut file: &File, path: &Path) -> Option<u32> {
     if let Err(err) = file.seek(SeekFrom::Start(0)) {
