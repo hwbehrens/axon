@@ -140,21 +140,48 @@ async fn ipc_command(socket: &Path, command: Value) -> Value {
         .write_all(format!("{command}\n").as_bytes())
         .await
         .expect("ipc write");
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .expect("ipc read");
-    serde_json::from_str(&line).expect("ipc reply JSON")
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .expect("IPC reply timeout")
+            .expect("ipc read");
+        let value: Value = serde_json::from_str(&line).expect("ipc reply JSON");
+        if value.get("event").is_some() {
+            continue;
+        }
+        return value;
+    }
 }
 
-async fn read_line_json(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-        .await
-        .expect("IPC read timeout")
-        .expect("IPC read");
-    serde_json::from_str(&line).expect("valid JSON line")
+async fn read_reply_json(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("IPC read timeout")
+            .expect("IPC read");
+        let value: Value = serde_json::from_str(&line).expect("valid JSON line");
+        if value.get("event").is_some() {
+            continue;
+        }
+        return value;
+    }
+}
+
+async fn read_request_event(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("IPC request event timeout")
+            .expect("IPC read");
+        let value: Value = serde_json::from_str(&line).expect("valid JSON line");
+        if value.get("event") == Some(&json!("request")) {
+            return value;
+        }
+    }
 }
 
 fn fresh_peer_token() -> (String, String) {
@@ -191,7 +218,7 @@ async fn stalled_save_does_not_block_unrelated_status_or_request_reply() {
     let (h_read, mut h_write) = handler.into_split();
     let mut h_reader = BufReader::new(h_read);
     h_write.write_all(b"{\"cmd\":\"serve\"}\n").await.unwrap();
-    assert_eq!(read_line_json(&mut h_reader).await["serving"], json!(true));
+    assert_eq!(read_reply_json(&mut h_reader).await["serving"], json!(true));
 
     // A sends a request to B; B's handler receives the request event and holds it.
     let socket_a = daemon_a.paths.socket.clone();
@@ -209,7 +236,7 @@ async fn stalled_save_does_not_block_unrelated_status_or_request_reply() {
         )
         .await
     });
-    let req_event = read_line_json(&mut h_reader).await;
+    let req_event = read_request_event(&mut h_reader).await;
     assert_eq!(req_event["event"], "request");
     let request_id = req_event["request_id"].as_str().unwrap().to_string();
 
@@ -251,7 +278,7 @@ async fn stalled_save_does_not_block_unrelated_status_or_request_reply() {
         )
         .await
         .unwrap();
-    let reply_ack = tokio::time::timeout(Duration::from_secs(2), read_line_json(&mut h_reader))
+    let reply_ack = tokio::time::timeout(Duration::from_secs(2), read_reply_json(&mut h_reader))
         .await
         .expect("reply must not block behind a stalled peer save");
     assert_eq!(reply_ack["ok"], json!(true));
@@ -317,11 +344,11 @@ async fn pipelined_commands_from_same_client_wait_for_in_flight_edit() {
     // Release the save: client 1 gets step-1 then step-2, and step-2 lists the
     // newly enrolled peer in strict FIFO order.
     daemon.pause.release();
-    let first = read_line_json(&mut c_reader).await;
+    let first = read_reply_json(&mut c_reader).await;
     assert_eq!(first["req_id"], "step-1");
     assert_eq!(first["ok"], json!(true));
 
-    let second = read_line_json(&mut c_reader).await;
+    let second = read_reply_json(&mut c_reader).await;
     assert_eq!(second["req_id"], "step-2");
     assert_eq!(second["ok"], json!(true));
     assert!(
