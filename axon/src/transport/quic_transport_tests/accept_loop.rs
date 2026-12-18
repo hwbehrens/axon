@@ -156,7 +156,7 @@ fn client_endpoint(identity: &Identity, verifier: Arc<dyn ServerCertVerifier>) -
         .make_quic_certificate()
         .expect("client certificate");
     let cert_chain = vec![CertificateDer::from(cert.cert_der)];
-    let key = PrivatePkcs8KeyDer::from(cert.key_der);
+    let key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
     let mut config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)

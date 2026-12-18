@@ -48,6 +48,12 @@ pub(crate) struct Cli {
     command: Commands,
 }
 
+impl Cli {
+    pub(crate) fn is_daemon(&self) -> bool {
+        matches!(self.command, Commands::Daemon { .. })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
     /// Start the daemon (runs in foreground).

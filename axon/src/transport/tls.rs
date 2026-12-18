@@ -62,7 +62,7 @@ pub(crate) fn build_endpoint(
     ensure_crypto_provider();
 
     let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
-    let private_key = PrivatePkcs8KeyDer::from(cert.key_der.clone());
+    let private_key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
 
     let (pair_request_tx, _) = broadcast::channel(512);
     let pair_request_seen = Arc::new(Mutex::new(HashMap::new()));

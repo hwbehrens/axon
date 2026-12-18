@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use zeroize::Zeroizing;
 
 use crate::config::AxonPaths;
 use crate::message::AgentId;
@@ -19,11 +20,11 @@ pub struct Identity {
 }
 
 // Deliberately not `Debug`: `key_der` holds the PKCS#8 private key and must
-// never be formatted into a log line or panic message.
+// never be formatted into a log line or panic message. Wiped on drop.
 #[derive(Clone)]
 pub struct QuicCertificate {
     pub cert_der: Vec<u8>,
-    pub key_der: Vec<u8>,
+    pub key_der: Zeroizing<Vec<u8>>,
 }
 
 impl Identity {
@@ -33,8 +34,8 @@ impl Identity {
         let signing_key = match load_existing_signing_key(&paths.identity_key)? {
             Some(key) => key,
             None => {
-                let mut seed = [0u8; 32];
-                getrandom::fill(&mut seed)
+                let mut seed = Zeroizing::new([0u8; 32]);
+                getrandom::fill(&mut *seed)
                     .map_err(|err| anyhow!("failed to gather randomness: {err}"))?;
                 let key = SigningKey::from_bytes(&seed);
                 write_seed_as_base64(&paths.identity_key, &seed)?;
@@ -44,12 +45,17 @@ impl Identity {
 
         let verifying = signing_key.verifying_key();
         let pubkey_b64 = STANDARD.encode(verifying.to_bytes());
-        fs::write(&paths.identity_pub, &pubkey_b64).with_context(|| {
-            format!(
-                "failed to write public key: {}",
-                paths.identity_pub.display()
-            )
-        })?;
+        let pub_matches = fs::read_to_string(&paths.identity_pub)
+            .ok()
+            .is_some_and(|existing| existing == pubkey_b64);
+        if !pub_matches {
+            fs::write(&paths.identity_pub, &pubkey_b64).with_context(|| {
+                format!(
+                    "failed to write public key: {}",
+                    paths.identity_pub.display()
+                )
+            })?;
+        }
 
         let agent_id = derive_agent_id(&verifying);
 
@@ -73,12 +79,12 @@ impl Identity {
     }
 
     pub fn make_quic_certificate(&self) -> Result<QuicCertificate> {
-        let seed = self.signing_key.to_bytes();
+        let seed = Zeroizing::new(self.signing_key.to_bytes());
         let public_key = self.signing_key.verifying_key().to_bytes();
-        let pkcs8 = ed25519_pkcs8_v2(&seed, &public_key);
+        let pkcs8 = Zeroizing::new(ed25519_pkcs8_v2(&seed, &public_key));
 
         let private_key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.clone()),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_slice().to_vec()),
         );
         let key_pair = KeyPair::from_der_and_sign_algo(&private_key_der, &PKCS_ED25519)
             .context("failed to build rcgen key pair")?;
@@ -94,9 +100,11 @@ impl Identity {
             .self_signed(&key_pair)
             .context("failed to build self-signed certificate")?;
         let cert_der = cert.der().to_vec();
-        let key_der = pkcs8;
 
-        Ok(QuicCertificate { cert_der, key_der })
+        Ok(QuicCertificate {
+            cert_der,
+            key_der: pkcs8,
+        })
     }
 }
 
@@ -152,31 +160,31 @@ fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
             path.display()
         )
     })?;
-    let seed = decode_seed_from_base64_text(text, path)?;
+    let seed = Zeroizing::new(decode_seed_from_base64_text(text, path)?);
     Ok(Some(SigningKey::from_bytes(&seed)))
 }
 
 fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<[u8; 32]> {
-    let bytes = STANDARD.decode(text.trim()).map_err(|err| {
+    let bytes = Zeroizing::new(STANDARD.decode(text.trim()).map_err(|err| {
         anyhow!(
             "invalid identity.key contents at {}: expected base64 text containing a 32-byte seed ({err}). \
              Remove identity.key and identity.pub from this root to re-initialize identity.",
             path.display()
         )
-    })?;
-    let seed: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+    })?);
+    let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         anyhow!(
             "invalid identity.key length at {}: expected 32 decoded bytes, got {}. \
              Remove identity.key and identity.pub from this root to re-initialize identity.",
             path.display(),
-            v.len()
+            bytes.len()
         )
     })?;
     Ok(seed)
 }
 
 fn write_seed_as_base64(path: &Path, seed: &[u8; 32]) -> Result<()> {
-    let key_b64 = STANDARD.encode(seed);
+    let key_b64 = Zeroizing::new(STANDARD.encode(seed));
     let mut file = create_private_key_file(path)
         .with_context(|| format!("failed to write private key: {}", path.display()))?;
     file.write_all(key_b64.as_bytes())
