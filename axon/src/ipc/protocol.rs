@@ -27,6 +27,35 @@ pub enum EncodeLineError {
     TooLarge(usize),
 }
 
+/// A single-line, size-bounded JSON frame produced exclusively by
+/// [`encode_reply_line`] or [`error_reply_line`].
+///
+/// Keeping the inner `Arc<str>` private makes it a compile error for any IPC
+/// writer or broadcaster to bypass [`MAX_IPC_LINE_LENGTH`] or the single-line
+/// guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedLine(Arc<str>);
+
+impl EncodedLine {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for EncodedLine {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for EncodedLine {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Serialize one outbound reply or event into a framed IPC line.
 ///
 /// The 65,536-byte limit INCLUDES the trailing newline (spec/IPC.md §2), so
@@ -35,7 +64,7 @@ pub enum EncodeLineError {
 /// reply, or a logged drop). Without this check a network envelope accepted
 /// under the wire limit becomes an oversized IPC line once wrapped in event
 /// JSON, and the client's reader would reject or choke on the frame.
-pub fn encode_reply_line(reply: &DaemonReply) -> Result<Arc<str>, EncodeLineError> {
+pub fn encode_reply_line(reply: &DaemonReply) -> Result<EncodedLine, EncodeLineError> {
     let serialized =
         serde_json::to_string(reply).map_err(|err| EncodeLineError::Serialize(err.to_string()))?;
     if serialized
@@ -50,7 +79,7 @@ pub fn encode_reply_line(reply: &DaemonReply) -> Result<Arc<str>, EncodeLineErro
     if serialized.len() + 1 > MAX_IPC_LINE_LENGTH {
         return Err(EncodeLineError::TooLarge(serialized.len() + 1));
     }
-    Ok(Arc::from(serialized))
+    Ok(EncodedLine(Arc::from(serialized)))
 }
 
 /// Encode a terminal error reply, guaranteed to fit the framed limit.
@@ -63,7 +92,7 @@ pub fn encode_reply_line(reply: &DaemonReply) -> Result<Arc<str>, EncodeLineErro
 pub fn error_reply_line(
     code: IpcErrorCode,
     req_id: Option<String>,
-) -> Result<Arc<str>, EncodeLineError> {
+) -> Result<EncodedLine, EncodeLineError> {
     let reply = |req_id: Option<String>| DaemonReply::Error {
         ok: false,
         error: code,
@@ -75,6 +104,21 @@ pub fn error_reply_line(
         Err(EncodeLineError::TooLarge(_)) => encode_reply_line(&reply(None)),
         Err(err) => Err(err),
     }
+}
+
+fn deserialize_bounded_req_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref req_id) = value
+        && req_id.len() > MAX_REQ_ID_BYTES
+    {
+        return Err(serde::de::Error::custom(format!(
+            "req_id exceeds {MAX_REQ_ID_BYTES} bytes"
+        )));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -125,19 +169,35 @@ pub enum IpcCommand {
         timeout_secs: Option<u64>,
         #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
         ref_id: Option<Uuid>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     Peers {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     Status {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     Whoami {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     AddPeer {
@@ -145,12 +205,20 @@ pub enum IpcCommand {
         agent_id: Option<AgentId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     RemovePeer {
         agent_id: AgentId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     WhoCan {
@@ -158,7 +226,11 @@ pub enum IpcCommand {
         /// descriptions. Absent/empty lists every reachable service.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     Serve {
@@ -168,7 +240,11 @@ pub enum IpcCommand {
         /// dispatch time (spec/IPC.md §4.7).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         manifest: Option<Manifest>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
     Reply {
@@ -181,7 +257,11 @@ pub enum IpcCommand {
         peer: Option<AgentId>,
         kind: IpcReplyKind,
         payload: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_bounded_req_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         req_id: Option<String>,
     },
 }

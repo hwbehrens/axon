@@ -37,7 +37,8 @@ use tracing::{debug, warn};
 use crate::discovery::record::ResolvedRecord;
 use crate::message::AgentId;
 use crate::peer_directory::{
-    MAX_OBSERVATIONS_PER_PEER, ObservationId, ObservationSource, PeerObservation,
+    MAX_OBSERVATIONS_PER_PEER, OBSERVATION_STALE_TIMEOUT, ObservationId, ObservationSource,
+    PeerObservation,
 };
 
 pub const SERVICE_TYPE: &str = "_axon._udp.local.";
@@ -48,6 +49,11 @@ pub const SERVICE_TYPE: &str = "_axon._udp.local.";
 /// a live observation is re-reported before the 5-second stale sweep can
 /// expire it. 30s leaves one full sweep in reserve.
 const MDNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+const _: () = assert!(
+    MDNS_REFRESH_INTERVAL.as_secs() < OBSERVATION_STALE_TIMEOUT.as_secs(),
+    "MDNS_REFRESH_INTERVAL must stay strictly below OBSERVATION_STALE_TIMEOUT"
+);
 
 /// Bound on waiting for the unregister (goodbye) and shutdown
 /// acknowledgements at teardown, matching the daemon's small child-task join

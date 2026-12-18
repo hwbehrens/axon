@@ -16,8 +16,8 @@ use super::auth;
 use super::bind::bind_socket;
 use super::client_handler::handle_client;
 use super::protocol::{
-    CommandEvent, DaemonReply, EncodeLineError, IpcErrorCode, WhoamiInfo, encode_reply_line,
-    error_reply_line,
+    CommandEvent, DaemonReply, EncodeLineError, EncodedLine, IpcErrorCode, WhoamiInfo,
+    encode_reply_line, error_reply_line,
 };
 use crate::message::Envelope;
 
@@ -52,7 +52,7 @@ impl std::error::Error for RequestEventError {}
 
 #[derive(Clone)]
 struct ClientHandle {
-    tx: mpsc::Sender<Arc<str>>,
+    tx: mpsc::Sender<EncodedLine>,
     cancel: CancellationToken,
 }
 
@@ -100,25 +100,30 @@ impl IpcServer {
         max_clients: usize,
         config: IpcServerConfig,
     ) -> Result<(Self, mpsc::Receiver<CommandEvent>)> {
-        if socket_path.exists() {
-            let meta = fs::symlink_metadata(&socket_path).with_context(|| {
-                format!(
-                    "failed to read metadata for socket path: {}",
-                    socket_path.display()
-                )
-            })?;
-            if !meta.file_type().is_socket() {
-                anyhow::bail!(
-                    "refusing to remove non-socket file at socket path: {}",
-                    socket_path.display()
-                );
+        match fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    anyhow::bail!(
+                        "refusing to remove non-socket file at socket path: {}",
+                        socket_path.display()
+                    );
+                }
+                fs::remove_file(&socket_path).with_context(|| {
+                    format!(
+                        "failed to remove stale unix socket: {}",
+                        socket_path.display()
+                    )
+                })?;
             }
-            fs::remove_file(&socket_path).with_context(|| {
-                format!(
-                    "failed to remove stale unix socket: {}",
-                    socket_path.display()
-                )
-            })?;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to read metadata for socket path: {}",
+                        socket_path.display()
+                    )
+                });
+            }
         }
 
         // Bind inside a private staging dir, then rename into place. The
@@ -370,7 +375,7 @@ impl IpcServer {
         self.cleanup_socket()
     }
 
-    async fn broadcast_line(&self, line: Arc<str>) -> Result<()> {
+    async fn broadcast_line(&self, line: EncodedLine) -> Result<()> {
         let mut clients = self.clients.lock().await;
         let mut disconnected = Vec::new();
         for (client_id, client) in clients.iter() {
@@ -462,7 +467,7 @@ impl IpcServer {
 
                 tracing::debug!(client_id, peer_uid = ?peer_uid, "accepted IPC client connection");
 
-                let (out_tx, out_rx) = mpsc::channel::<Arc<str>>(max_client_queue);
+                let (out_tx, out_rx) = mpsc::channel::<EncodedLine>(max_client_queue);
                 // Child of `server_cancel` so shutdown cancels this client even
                 // if `shutdown()` races client insertion.
                 let cancel = server_cancel.child_token();

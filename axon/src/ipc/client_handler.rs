@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -10,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::line_reader::{ReadLineOutcome, read_bounded_line};
 use super::protocol::{
-    CommandEvent, IpcCommand, IpcErrorCode, MAX_IPC_LINE_LENGTH, MAX_REQ_ID_BYTES, error_reply_line,
+    CommandEvent, EncodedLine, IpcCommand, IpcErrorCode, MAX_IPC_LINE_LENGTH, MAX_REQ_ID_BYTES,
+    error_reply_line,
 };
 
 /// Maximum time the handler may spend draining an overlong line before the
@@ -25,7 +25,7 @@ pub(super) const IPC_OVERLONG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// even malformed-command replies respect the framed limit (spec/IPC.md
 /// §2). The req_id echo is dropped (not truncated) if it would overflow —
 /// it is bounded at ingress anyway; this is defense in depth.
-fn build_error_line(error: IpcErrorCode, req_id: Option<String>) -> Option<Arc<str>> {
+fn build_error_line(error: IpcErrorCode, req_id: Option<String>) -> Option<EncodedLine> {
     error_reply_line(error, req_id).ok()
 }
 
@@ -42,7 +42,7 @@ fn extract_req_id(line: &str) -> Option<String> {
 }
 
 fn try_queue_error(
-    out_tx: &mpsc::Sender<Arc<str>>,
+    out_tx: &mpsc::Sender<EncodedLine>,
     error: IpcErrorCode,
     req_id: Option<String>,
 ) -> bool {
@@ -61,13 +61,16 @@ enum WriterCloseMode {
     FlushQueued,
 }
 
-async fn write_framed_line(write_half: &mut tokio::net::unix::OwnedWriteHalf, line: &str) -> bool {
+async fn write_framed_line(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    line: &EncodedLine,
+) -> bool {
     write_half.write_all(line.as_bytes()).await.is_ok() && write_half.write_all(b"\n").await.is_ok()
 }
 
 fn spawn_writer(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
-    mut out_rx: mpsc::Receiver<Arc<str>>,
+    mut out_rx: mpsc::Receiver<EncodedLine>,
     writer_cancel: CancellationToken,
     mut writer_close_rx: oneshot::Receiver<WriterCloseMode>,
 ) -> tokio::task::JoinHandle<()> {
@@ -139,8 +142,8 @@ async fn drain_overlong_line(
 pub(super) async fn handle_client(
     socket: UnixStream,
     client_id: u64,
-    out_tx: mpsc::Sender<Arc<str>>,
-    out_rx: mpsc::Receiver<Arc<str>>,
+    out_tx: mpsc::Sender<EncodedLine>,
+    out_rx: mpsc::Receiver<EncodedLine>,
     cmd_tx: mpsc::Sender<CommandEvent>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -207,13 +210,16 @@ pub(super) async fn handle_client(
 async fn dispatch_raw_line(
     buf: &[u8],
     client_id: u64,
-    out_tx: &mpsc::Sender<Arc<str>>,
+    out_tx: &mpsc::Sender<EncodedLine>,
     cmd_tx: &mpsc::Sender<CommandEvent>,
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let Ok(line) = std::str::from_utf8(buf) else {
         return Ok(try_queue_error(out_tx, IpcErrorCode::InvalidCommand, None));
     };
+    // `IpcCommand` validates `req_id.len() <= MAX_REQ_ID_BYTES` during
+    // deserialization, and `extract_req_id` filters oversized echoes when
+    // replying to malformed lines.
     let command = match serde_json::from_str::<IpcCommand>(line) {
         Ok(command) => command,
         Err(_) => {
@@ -224,12 +230,6 @@ async fn dispatch_raw_line(
             ));
         }
     };
-    if command
-        .req_id()
-        .is_some_and(|req_id| req_id.len() > MAX_REQ_ID_BYTES)
-    {
-        return Ok(try_queue_error(out_tx, IpcErrorCode::InvalidCommand, None));
-    }
     tokio::select! {
         _ = cancel.cancelled() => Ok(false),
         result = cmd_tx.send(CommandEvent { client_id, command }) => {

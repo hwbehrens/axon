@@ -12,7 +12,7 @@ use tokio_util::task::TaskTracker;
 use super::*;
 use crate::message::MessageKind;
 
-fn test_server_with_clients(clients: HashMap<u64, mpsc::Sender<Arc<str>>>) -> IpcServer {
+fn test_server_with_clients(clients: HashMap<u64, mpsc::Sender<EncodedLine>>) -> IpcServer {
     let clients = clients
         .into_iter()
         .map(|(id, tx)| {
@@ -39,14 +39,18 @@ fn test_server_with_clients(clients: HashMap<u64, mpsc::Sender<Arc<str>>>) -> Ip
     }
 }
 
+fn prefill_line() -> EncodedLine {
+    error_reply_line(IpcErrorCode::InternalError, None).expect("prefill error line")
+}
+
 #[tokio::test]
 async fn broadcast_inbound_disconnects_full_client_queue() {
-    let (slow_tx, mut slow_rx) = mpsc::channel::<Arc<str>>(1);
+    let (slow_tx, mut slow_rx) = mpsc::channel::<EncodedLine>(1);
     slow_tx
-        .try_send(Arc::from("{\"prefill\":true}"))
+        .try_send(prefill_line())
         .expect("prefill slow queue");
 
-    let (healthy_tx, mut healthy_rx) = mpsc::channel::<Arc<str>>(8);
+    let (healthy_tx, mut healthy_rx) = mpsc::channel::<EncodedLine>(8);
 
     let mut clients = HashMap::new();
     clients.insert(1, slow_tx);
@@ -82,7 +86,7 @@ async fn broadcast_inbound_disconnects_full_client_queue() {
 
 #[tokio::test]
 async fn close_client_cancels_client_handle() {
-    let (tx, _rx) = mpsc::channel::<Arc<str>>(1);
+    let (tx, _rx) = mpsc::channel::<EncodedLine>(1);
     let cancel = CancellationToken::new();
 
     let mut clients = HashMap::new();
@@ -117,8 +121,8 @@ async fn close_client_cancels_client_handle() {
 
 #[tokio::test]
 async fn broadcast_peer_candidate_reaches_connected_clients() {
-    let (tx_a, mut rx_a) = mpsc::channel::<Arc<str>>(8);
-    let (tx_b, mut rx_b) = mpsc::channel::<Arc<str>>(8);
+    let (tx_a, mut rx_a) = mpsc::channel::<EncodedLine>(8);
+    let (tx_b, mut rx_b) = mpsc::channel::<EncodedLine>(8);
 
     let mut clients = HashMap::new();
     clients.insert(1, tx_a);
@@ -160,8 +164,8 @@ fn agent_b() -> crate::message::AgentId {
     crate::message::AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap()
 }
 
-fn single_client_server() -> (IpcServer, mpsc::Receiver<Arc<str>>) {
-    let (tx, rx) = mpsc::channel::<Arc<str>>(8);
+fn single_client_server() -> (IpcServer, mpsc::Receiver<EncodedLine>) {
+    let (tx, rx) = mpsc::channel::<EncodedLine>(8);
     let mut clients = HashMap::new();
     clients.insert(1u64, tx);
     (test_server_with_clients(clients), rx)
@@ -256,8 +260,8 @@ async fn oversized_request_event_fails_delivery_explicitly() {
 
 #[tokio::test]
 async fn overflowed_request_event_closes_the_handler_and_is_classified() {
-    let (tx, _rx) = mpsc::channel::<Arc<str>>(1);
-    tx.try_send(Arc::from("{\"prefill\":true}"))
+    let (tx, _rx) = mpsc::channel::<EncodedLine>(1);
+    tx.try_send(prefill_line())
         .expect("prefill the handler's bounded queue");
     let mut clients = HashMap::new();
     clients.insert(1u64, tx);
@@ -311,8 +315,8 @@ async fn oversized_reply_fallback_never_panics_even_with_pathological_req_id() {
 
 #[tokio::test]
 async fn reply_to_a_full_queue_disconnects_without_stalling_the_control_loop() {
-    let (tx, _rx) = mpsc::channel::<Arc<str>>(1);
-    tx.try_send(Arc::from("{\"prefill\":true}"))
+    let (tx, _rx) = mpsc::channel::<EncodedLine>(1);
+    tx.try_send(prefill_line())
         .expect("prefill the slow client's queue");
     let mut clients = HashMap::new();
     clients.insert(1u64, tx);
@@ -352,5 +356,26 @@ fn accept_backoff_is_monotonic_and_capped() {
         accept_backoff(u32::MAX),
         accept_backoff(6),
         "the backoff must cap once the exponent saturates"
+    );
+}
+
+#[tokio::test]
+async fn bind_rejects_dangling_symlink_at_socket_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("axon.sock");
+    std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &sock)
+        .expect("create dangling symlink");
+
+    let err = IpcServer::bind(sock.clone(), 8, IpcServerConfig::default())
+        .await
+        .err()
+        .expect("dangling symlink must be rejected");
+    assert!(
+        err.to_string().contains("non-socket"),
+        "expected non-socket rejection, got: {err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&sock).is_ok(),
+        "dangling symlink must not be removed"
     );
 }

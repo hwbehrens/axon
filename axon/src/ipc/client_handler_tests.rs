@@ -23,7 +23,7 @@ struct TestClient {
 
 async fn spawn_client() -> TestClient {
     let (client_sock, daemon_sock) = UnixStream::pair().expect("socket pair");
-    let (out_tx, out_rx) = mpsc::channel::<std::sync::Arc<str>>(16);
+    let (out_tx, out_rx) = mpsc::channel::<super::EncodedLine>(16);
     let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEvent>(16);
     let cancel = CancellationToken::new();
     let handle = tokio::spawn(async move {
