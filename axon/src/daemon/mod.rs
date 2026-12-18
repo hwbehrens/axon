@@ -17,6 +17,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use command_handler::{Counters, DaemonContext, handle_command};
 use lockfile::DaemonLock;
+pub use lockfile::{path_refers_to_same_file, pid_is_alive, try_lock_exclusive};
 
 use crate::config::{AxonPaths, Config};
 use crate::discovery::{DiscoveryEvent, run_mdns_discovery};

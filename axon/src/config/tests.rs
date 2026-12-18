@@ -317,31 +317,26 @@ fn ensure_root_exists_rejects_symlinked_root() {
 }
 
 #[test]
-fn discover_with_override_ignores_blank_axon_root_env() {
-    // Env mutation must be serialized against other env-touching tests.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
+fn resolve_root_enforces_override_env_and_home_precedence() {
+    let override_path = std::path::Path::new("/tmp/cli-override");
 
-    // SAFETY: single-threaded access to this process env var is guaranteed
-    // by ENV_LOCK; no other test reads AXON_ROOT concurrently.
-    let previous = std::env::var("AXON_ROOT").ok();
-    unsafe { std::env::set_var("AXON_ROOT", "   \t") };
-    let discovered = AxonPaths::discover_with_override(None).expect("discover falls through");
-    match previous {
-        Some(value) => unsafe { std::env::set_var("AXON_ROOT", value) },
-        None => unsafe { std::env::remove_var("AXON_ROOT") },
-    }
-
-    assert_eq!(
-        discovered.root,
-        std::env::var("HOME")
-            .map(|home| std::path::PathBuf::from(home).join(".axon"))
-            .unwrap_or_default(),
-        "a blank AXON_ROOT must fall through to HOME discovery"
-    );
-
-    let override_root = tempdir().expect("tempdir");
+    // CLI override beats AXON_ROOT and HOME.
     let overridden =
-        AxonPaths::discover_with_override(Some(override_root.path())).expect("override wins");
-    assert_eq!(overridden.root, override_root.path());
+        AxonPaths::resolve_root(Some(override_path), Some("/tmp/env-root"), Some("/home/u"))
+            .expect("override wins");
+    assert_eq!(overridden.root, override_path);
+
+    // Non-blank AXON_ROOT beats HOME when no CLI override is present.
+    let from_env =
+        AxonPaths::resolve_root(None, Some("/tmp/env-root"), Some("/home/u")).expect("env wins");
+    assert_eq!(from_env.root, std::path::Path::new("/tmp/env-root"));
+
+    // Blank/whitespace AXON_ROOT falls through to HOME/.axon.
+    let from_home = AxonPaths::resolve_root(None, Some("   \t"), Some("/home/u"))
+        .expect("blank AXON_ROOT falls through to HOME");
+    assert_eq!(from_home.root, std::path::Path::new("/home/u/.axon"));
+
+    // Missing or empty HOME errors clearly when neither override nor AXON_ROOT is set.
+    assert!(AxonPaths::resolve_root(None, None, None).is_err());
+    assert!(AxonPaths::resolve_root(None, Some("  "), Some("")).is_err());
 }

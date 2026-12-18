@@ -16,13 +16,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use axon::config::AxonPaths;
+use axon::daemon::{path_refers_to_same_file, pid_is_alive, try_lock_exclusive};
 
 use crate::app::doctor::{DoctorArgs, DoctorReport};
 
@@ -325,28 +325,12 @@ fn read_pid_line(file: &File) -> Result<PidLine> {
 /// path still names the inode this process locked: if the file was replaced
 /// (a daemon started concurrently), leave the new file alone.
 fn remove_stale_lock(path: &Path, stale: &StaleLock) -> Result<()> {
-    let locked = stale
-        .file
-        .metadata()
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    let named = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    if locked.dev() != named.dev() || locked.ino() != named.ino() {
+    if !path_refers_to_same_file(&stale.file, path) {
         bail!("daemon.pid was replaced while it was being inspected; refusing to remove it");
     }
     fs::remove_file(path)
         .with_context(|| format!("failed removing stale daemon.pid: {}", path.display()))?;
     Ok(())
-}
-
-fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
-    // SAFETY: flock(2) operates only on the descriptor owned by `file`;
-    // LOCK_NB keeps it non-blocking so doctor never waits on a live daemon.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(());
-    }
-    Err(std::io::Error::last_os_error())
 }
 
 fn compact_value(value: &str) -> String {
@@ -359,23 +343,6 @@ fn compact_value(value: &str) -> String {
     let mut prefix: String = value.chars().take(max_chars).collect();
     prefix.push_str("...");
     prefix
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-
-    // SAFETY: kill(pid, 0) probes process existence/permission without sending a signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-
-    matches!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(code) if code == libc::EPERM
-    )
 }
 
 #[cfg(test)]

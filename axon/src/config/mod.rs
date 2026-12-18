@@ -23,20 +23,35 @@ pub struct AxonPaths {
 
 impl AxonPaths {
     pub fn discover_with_override(override_root: Option<&Path>) -> Result<Self> {
-        if let Some(root) = override_root {
-            return Ok(Self::from_root(root.to_path_buf()));
-        }
-        if let Ok(root) = env::var("AXON_ROOT")
-            && !root.trim().is_empty()
-        {
-            return Ok(Self::from_root(PathBuf::from(root)));
-        }
-        Self::discover()
+        let axon_root = env::var("AXON_ROOT").ok();
+        let home = env::var("HOME").ok();
+        Self::resolve_root(override_root, axon_root.as_deref(), home.as_deref())
     }
 
     pub fn discover() -> Result<Self> {
-        let home = env::var("HOME").context("HOME is not set")?;
-        Ok(Self::from_root(Path::new(&home).join(".axon")))
+        let home = env::var("HOME").ok();
+        Self::resolve_root(None, None, home.as_deref())
+    }
+
+    /// Pure state-root precedence resolver (`override_root` -> non-blank
+    /// `AXON_ROOT` -> `$HOME/.axon`). Separated from `std::env::var` so
+    /// precedence rules are testable without mutating process-wide
+    /// environment state.
+    pub(crate) fn resolve_root(
+        override_root: Option<&Path>,
+        axon_root_env: Option<&str>,
+        home_env: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(root) = override_root {
+            return Ok(Self::from_root(root.to_path_buf()));
+        }
+        if let Some(root) = axon_root_env.filter(|value| !value.trim().is_empty()) {
+            return Ok(Self::from_root(PathBuf::from(root)));
+        }
+        let home = home_env
+            .filter(|value| !value.is_empty())
+            .context("HOME is not set")?;
+        Ok(Self::from_root(Path::new(home).join(".axon")))
     }
 
     pub fn from_root(root: PathBuf) -> Self {

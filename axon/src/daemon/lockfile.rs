@@ -227,7 +227,10 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn pid_is_alive(pid: u32) -> bool {
+/// Probe whether a Unix PID currently refers to a live process via
+/// `kill(pid, 0)`. Shared by the daemon startup backstop and `axon doctor`
+/// while each retains its own policy.
+pub fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
@@ -292,7 +295,9 @@ fn reject_non_regular_lock_path(path: &Path) -> Result<()> {
     }
 }
 
-fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
+/// Attempt a non-blocking exclusive `flock(2)` on `file`. Returns
+/// `ErrorKind::WouldBlock` when another process holds the lock.
+pub fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
     // SAFETY: flock(2) operates only on the descriptor owned by `file`;
     // LOCK_NB keeps it non-blocking. The kernel releases the lock when the
     // descriptor closes, so a crashed daemon cannot strand it.
@@ -303,7 +308,9 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
     Err(std::io::Error::last_os_error())
 }
 
-fn path_refers_to_same_file(file: &File, path: &Path) -> bool {
+/// True when `path` currently resolves (without following symlinks) to the
+/// same `(dev, ino)` inode as the open descriptor `file`.
+pub fn path_refers_to_same_file(file: &File, path: &Path) -> bool {
     let Ok(fd_meta) = file.metadata() else {
         return false;
     };

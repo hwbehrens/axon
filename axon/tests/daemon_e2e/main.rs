@@ -19,6 +19,7 @@ mod enrollment;
 mod lease;
 mod ports;
 mod saturation;
+mod timeouts;
 mod traffic;
 
 use ports::{PORT_BIND_ATTEMPTS, free_port, is_port_conflict, spawn_ready, wait_for_ready};

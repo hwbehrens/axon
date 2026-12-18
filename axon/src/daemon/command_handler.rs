@@ -492,7 +492,3 @@ pub(crate) fn reserve_slot(counter: &AtomicUsize, max: usize) -> Option<()> {
 #[cfg(test)]
 #[path = "command_handler_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "command_handler_timeout_tests.rs"]
-mod timeout_tests;
