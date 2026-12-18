@@ -157,7 +157,13 @@ async fn fresh_cross_dial_candidate_with_preferred_direction_replaces_incumbent(
             gate_ok,
         )
         .await;
-    assert!(matches!(first, Admission::Accepted { .. }));
+    let (first_gen, first_id) = match first {
+        Admission::Accepted {
+            generation,
+            instance_id,
+        } => (generation, instance_id),
+        _ => panic!("empty slot must accept incumbent"),
+    };
 
     let (_out2, racer_conn) = handshake_into(&owner, &peer_node).await;
     let second = registry
@@ -168,10 +174,22 @@ async fn fresh_cross_dial_candidate_with_preferred_direction_replaces_incumbent(
             gate_ok,
         )
         .await;
-    assert!(
-        matches!(second, Admission::Accepted { .. }),
-        "preferred-direction candidate inside the window must win"
+    let (second_gen, second_id) = match second {
+        Admission::Accepted {
+            generation,
+            instance_id,
+        } => (generation, instance_id),
+        _ => panic!("preferred-direction candidate inside the window must win"),
+    };
+    assert_eq!(
+        first_gen, second_gen,
+        "cross-dial replacement reuses the generation"
     );
+    assert!(
+        second_id > first_id,
+        "cross-dial replacement must allocate a fresh connection instance ID even when generation is unchanged"
+    );
+    assert_eq!(registry.live_connection_id(&peer).await, Some(second_id));
 
     let current = registry.live_slot(&peer).await.expect("authoritative slot");
     assert_eq!(current.stable_id(), racer_conn.stable_id());
@@ -224,7 +242,10 @@ async fn aged_healthy_incumbent_rejects_late_preferred_direction_candidate() {
         )
         .await;
     match admission {
-        Admission::Existing(existing) => {
+        Admission::Existing {
+            connection: existing,
+            ..
+        } => {
             assert_eq!(existing.stable_id(), incumbent_conn.stable_id());
         }
         _ => {

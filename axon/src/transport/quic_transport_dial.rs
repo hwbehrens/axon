@@ -20,7 +20,7 @@ use super::super::DIAL_TIMEOUT;
 use super::super::DialPeer;
 use super::super::connection::SendError;
 use super::super::connection::derive_peer_id_from_connection;
-use super::super::connection_registry::{Admission, Direction};
+use super::super::connection_registry::{Admission, ConnectionId, Direction};
 use super::super::tls::with_handshake_remote_addr;
 use super::ConnectionManager;
 use tokio::sync::Mutex;
@@ -41,8 +41,8 @@ impl ConnectionManager {
         directory: &PeerDirectory,
         peer: &AgentId,
         deadline: Instant,
-    ) -> Result<quinn::Connection, SendError> {
-        if let Some(existing) = self.registry.live_slot(peer).await {
+    ) -> Result<(ConnectionId, quinn::Connection), SendError> {
+        if let Some(existing) = self.registry.live_slot_with_id(peer).await {
             return Ok(existing);
         }
         let dial_cancel = self.dial_token(peer).await;
@@ -157,6 +157,7 @@ impl ConnectionManager {
     pub async fn ensure_connection(&self, peer: &DialPeer) -> Result<quinn::Connection> {
         self.dial(peer, Instant::now() + DIAL_TIMEOUT)
             .await
+            .map(|(_, connection)| connection)
             .map_err(|err| err.inner)
     }
 
@@ -169,8 +170,8 @@ impl ConnectionManager {
         &self,
         peer: &DialPeer,
         deadline: Instant,
-    ) -> Result<quinn::Connection, SendError> {
-        if let Some(existing) = self.registry.live_slot(&peer.agent_id).await {
+    ) -> Result<(ConnectionId, quinn::Connection), SendError> {
+        if let Some(existing) = self.registry.live_slot_with_id(&peer.agent_id).await {
             return Ok(existing);
         }
         // Attempt token: capture THIS peer's enrollment epoch before anything
@@ -215,7 +216,7 @@ impl ConnectionManager {
                 })?
             }
         };
-        if let Some(existing) = self.registry.live_slot(&peer.agent_id).await {
+        if let Some(existing) = self.registry.live_slot_with_id(&peer.agent_id).await {
             return Ok(existing);
         }
         let permit = self
@@ -289,16 +290,22 @@ impl ConnectionManager {
             )
             .await
         {
-            Admission::Accepted { generation } => {
+            Admission::Accepted {
+                generation,
+                instance_id,
+            } => {
                 self.spawn_connection_loop(
                     peer.agent_id.clone(),
                     generation,
                     connection.clone(),
                     permit,
                 );
-                Ok(connection)
+                Ok((instance_id, connection))
             }
-            Admission::Existing(existing) => Ok(existing),
+            Admission::Existing {
+                connection,
+                instance_id,
+            } => Ok((instance_id, connection)),
             Admission::Rejected => Err(SendError::pre_send(anyhow!(
                 "peer {} was revoked or admission could not be verified \
                  during connection setup",

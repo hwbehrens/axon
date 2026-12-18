@@ -188,3 +188,142 @@ async fn re_serving_refreshes_the_published_manifest() {
     daemon_a.stop().await;
     daemon_b.stop().await;
 }
+
+/// Reconnect regression: when peer B restarts with the same identity and
+/// publishes a different service while A makes no capability query during
+/// the disconnect gap, A's `peers` summary must not display B's stale service
+/// and `who_can` must immediately pull the new service instead of returning
+/// the old cached manifest.
+#[tokio::test]
+async fn reconnected_peer_does_not_expose_stale_capabilities_across_unobserved_gap() {
+    let pending = prepare_identities();
+    let port_b = pending.port_b;
+    enroll_pair(&pending).await;
+    let (daemon_a, daemon_b) = start_pair(pending, None).await.expect("start pair");
+    let peer_b = daemon_b.identity.agent_id().to_string();
+    wait_for_peer_connected(&daemon_a.paths.socket, &peer_b).await;
+
+    // 1. B publishes `old_service`, A queries `who_can` and `peers` to populate cache.
+    let handler_old = UnixStream::connect(&daemon_b.paths.socket).await.unwrap();
+    let (read_old, mut write_old) = handler_old.into_split();
+    let mut reader_old = BufReader::new(read_old);
+    write_old
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "cmd": "serve",
+                    "manifest": {
+                        "name": "worker-old",
+                        "services": [{"id": "old_service", "description": "Old service"}]
+                    }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(&mut reader_old).await["ok"], json!(true));
+
+    let first_who_can = ipc_command(&daemon_a.paths.socket, json!({"cmd": "who_can"})).await;
+    assert_eq!(
+        first_who_can["matches"][0]["services"][0]["id"],
+        "old_service"
+    );
+
+    // 2. Stop B and wait for A to observe zero connections. Make NO capability
+    //    query during the gap.
+    drop(write_old);
+    drop(reader_old);
+    let (root_b, paths_b, identity_b) = daemon_b.into_parts().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon A never observed B disconnecting"
+        );
+        let status = ipc_command(&daemon_a.paths.socket, json!({"cmd": "status"})).await;
+        if status["peers_connected"] == json!(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Wait for quinn's in-process draining driver to release `port_b`
+    //    (an exited OS process releases the fd immediately), then restart B
+    //    with the same identity and port, publish `new_service`, and wait for
+    //    A to reconnect — still without querying `who_can`.
+    let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::net::UdpSocket::bind(("0.0.0.0", port_b)).is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < bind_deadline,
+            "old daemon B UDP port {port_b} was never released"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut daemon_b = spawn(root_b, paths_b, identity_b, port_b);
+    wait_for_ready(&mut daemon_b)
+        .await
+        .expect("restarted daemon B ready");
+
+    let handler_new = UnixStream::connect(&daemon_b.paths.socket).await.unwrap();
+    let (read_new, mut write_new) = handler_new.into_split();
+    let mut reader_new = BufReader::new(read_new);
+    write_new
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "cmd": "serve",
+                    "manifest": {
+                        "name": "worker-new",
+                        "services": [{"id": "new_service", "description": "New service"}]
+                    }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(&mut reader_new).await["ok"], json!(true));
+
+    wait_for_peer_connected(&daemon_a.paths.socket, &peer_b).await;
+
+    // 4. `peers` must NOT advertise `old_service` from the superseded connection.
+    let peers_before = ipc_command(&daemon_a.paths.socket, json!({"cmd": "peers"})).await;
+    let peer_entry = peers_before["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agent_id"] == json!(&peer_b))
+        .expect("peer B listed");
+    assert!(
+        peer_entry.get("services").is_none(),
+        "reconnected peer must not show stale services from previous connection: {peer_entry}"
+    );
+
+    // 5. `who_can` must immediately pull `new_service` despite the 60s TTL.
+    let second_who_can = ipc_command(&daemon_a.paths.socket, json!({"cmd": "who_can"})).await;
+    assert_eq!(second_who_can["ok"], json!(true));
+    assert_eq!(
+        second_who_can["matches"][0]["services"][0]["id"], "new_service",
+        "who_can must refresh across reconnect instead of returning stale old_service: {second_who_can}"
+    );
+
+    // 6. Now `peers` reflects `new_service`.
+    let peers_after = ipc_command(&daemon_a.paths.socket, json!({"cmd": "peers"})).await;
+    let peer_entry = peers_after["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agent_id"] == json!(&peer_b))
+        .expect("peer B listed");
+    assert_eq!(peer_entry["services"], json!(["new_service"]));
+
+    drop(write_new);
+    daemon_a.stop().await;
+    daemon_b.stop().await;
+}

@@ -6,6 +6,21 @@ use tokio::sync::RwLock;
 
 use crate::message::AgentId;
 
+/// Opaque, strictly monotonic identifier assigned to each installed
+/// connection slot. Fresh on every installation — including cross-dial
+/// replacements that reuse a generation — so connection-scoped runtime caches
+/// (like remote capability manifests) cannot conflate a superseded connection
+/// with its replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionId(u64);
+
+impl ConnectionId {
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     Inbound,
@@ -15,6 +30,7 @@ pub(crate) enum Direction {
 #[derive(Clone)]
 struct ConnectionSlot {
     generation: u64,
+    instance_id: ConnectionId,
     direction: Direction,
     connection: quinn::Connection,
     /// When this slot became authoritative. Bounds the window during which a
@@ -26,9 +42,18 @@ struct ConnectionSlot {
 struct RegistryState {
     slots: HashMap<AgentId, ConnectionSlot>,
     generations: HashMap<AgentId, u64>,
+    next_instance_id: u64,
 }
 
 impl RegistryState {
+    fn allocate_instance_id(&mut self) -> ConnectionId {
+        self.next_instance_id = self
+            .next_instance_id
+            .checked_add(1)
+            .expect("connection instance id space exhausted");
+        ConnectionId(self.next_instance_id)
+    }
+
     /// Remove the peer's slot when its connection has closed, advancing the
     /// generation so stale attempt/teardown outcomes can neither mutate nor
     /// resurrect the emptied slot. The caller must hold the state write lock.
@@ -53,8 +78,12 @@ pub(crate) struct ConnectionRegistry {
 pub(crate) enum Admission {
     Accepted {
         generation: u64,
+        instance_id: ConnectionId,
     },
-    Existing(quinn::Connection),
+    Existing {
+        connection: quinn::Connection,
+        instance_id: ConnectionId,
+    },
     /// The admission gate refused the connection (e.g., the peer was revoked
     /// while its handshake was in flight). The connection has been closed;
     /// no slot was created or changed.
@@ -69,16 +98,35 @@ impl ConnectionRegistry {
         }
     }
 
-    /// The peer's authoritative connection, if any.
+    /// The peer's authoritative connection and its opaque installation ID,
+    /// if any.
     ///
     /// Reads lazily reap a closed slot (removing it and advancing the
     /// generation), so a dead slot never lingers as authoritative and stale
     /// outcomes cannot mutate the emptied slot. That cleanup is a mutation,
     /// which is why this takes the write lock despite being a query.
-    pub(crate) async fn live_slot(&self, peer: &AgentId) -> Option<quinn::Connection> {
+    pub(crate) async fn live_slot_with_id(
+        &self,
+        peer: &AgentId,
+    ) -> Option<(ConnectionId, quinn::Connection)> {
         let mut state = self.state.write().await;
         state.reap_closed(peer);
-        state.slots.get(peer).map(|slot| slot.connection.clone())
+        state
+            .slots
+            .get(peer)
+            .map(|slot| (slot.instance_id, slot.connection.clone()))
+    }
+
+    pub(crate) async fn live_slot(&self, peer: &AgentId) -> Option<quinn::Connection> {
+        self.live_slot_with_id(peer)
+            .await
+            .map(|(_, connection)| connection)
+    }
+
+    pub(crate) async fn live_connection_id(&self, peer: &AgentId) -> Option<ConnectionId> {
+        let mut state = self.state.write().await;
+        state.reap_closed(peer);
+        state.slots.get(peer).map(|slot| slot.instance_id)
     }
 
     /// Admission with an authorization gate consulted atomically against
@@ -134,7 +182,10 @@ impl ConnectionRegistry {
         let generation = *state.generations.entry(peer.clone()).or_default();
         if let Some(incumbent) = state.slots.get(&peer) {
             if incumbent.connection.stable_id() == connection.stable_id() {
-                return Admission::Existing(incumbent.connection.clone());
+                return Admission::Existing {
+                    connection: incumbent.connection.clone(),
+                    instance_id: incumbent.instance_id,
+                };
             }
             let preferred = if self.local_agent_id < peer {
                 Direction::Outbound
@@ -157,13 +208,18 @@ impl ConnectionRegistry {
                 || !within_cross_dial_window
             {
                 connection.close(0u32.into(), b"duplicate connection");
-                return Admission::Existing(incumbent.connection.clone());
+                return Admission::Existing {
+                    connection: incumbent.connection.clone(),
+                    instance_id: incumbent.instance_id,
+                };
             }
         }
+        let instance_id = state.allocate_instance_id();
         let replaced = state.slots.insert(
             peer,
             ConnectionSlot {
                 generation,
+                instance_id,
                 direction,
                 connection: connection.clone(),
                 installed_at: Instant::now(),
@@ -175,7 +231,10 @@ impl ConnectionRegistry {
                 .connection
                 .close(0u32.into(), b"preferred connection selected");
         }
-        Admission::Accepted { generation }
+        Admission::Accepted {
+            generation,
+            instance_id,
+        }
     }
 
     pub(crate) async fn release_if_current(

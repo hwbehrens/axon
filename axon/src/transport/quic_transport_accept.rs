@@ -167,7 +167,7 @@ impl ConnectionManager {
                 self.admission_gate(gate_peer, captured_epoch),
             )
             .await;
-        if let Admission::Accepted { generation } = admission {
+        if let Admission::Accepted { generation, .. } = admission {
             self.spawn_connection_loop(peer, generation, connection, permit);
         }
     }

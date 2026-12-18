@@ -124,7 +124,8 @@ pub(crate) async fn handle_command(cmd: CommandEvent, ctx: &DaemonContext) -> Re
         IpcCommand::Peers { req_id } => {
             let mut peers = Vec::new();
             for peer in ctx.directory.list().await {
-                let connected = ctx.transport.has_connection(peer.identity.agent_id()).await;
+                let conn_id = ctx.transport.connection_id(peer.identity.agent_id()).await;
+                let connected = conn_id.is_some();
                 let trust = match peer.trust {
                     PeerTrust::Candidate => "candidate",
                     PeerTrust::Enrolled => "enrolled",
@@ -142,11 +143,11 @@ pub(crate) async fn handle_command(cmd: CommandEvent, ctx: &DaemonContext) -> Re
                 locators.extend(peer.observed_endpoints.iter().map(ToString::to_string));
                 locators.sort();
                 locators.dedup();
-                // Advisory summary, visible only while the peer is
-                // connected — never for a disconnected record.
-                let services = if connected {
+                // Advisory summary, visible only while the peer's current
+                // connection matches the cached manifest's connection ID.
+                let services = if let Some(conn_id) = conn_id {
                     ctx.manifest_cache
-                        .get(peer.identity.agent_id())
+                        .get(peer.identity.agent_id(), conn_id)
                         .await
                         .map(|manifest| {
                             manifest

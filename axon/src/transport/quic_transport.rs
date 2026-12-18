@@ -24,7 +24,7 @@ use crate::transport::PairRequest;
 
 use super::DIAL_TIMEOUT;
 use super::connection::{SendError, retry_permitted, send_request, send_unidirectional};
-use super::connection_registry::ConnectionRegistry;
+use super::connection_registry::{ConnectionId, ConnectionRegistry};
 use super::reconnect::ReconnectBook;
 use super::tls::build_endpoint;
 
@@ -230,7 +230,15 @@ impl ConnectionManager {
     }
 
     pub async fn has_connection(&self, agent_id: &AgentId) -> bool {
-        self.registry.live_slot(agent_id).await.is_some()
+        self.connection_id(agent_id).await.is_some()
+    }
+
+    /// Opaque installation ID of the peer's currently authoritative live
+    /// connection, if any. Changes on every new connection installation
+    /// (including cross-dial replacements), letting connection-scoped caches
+    /// reject stale records across reconnects.
+    pub async fn connection_id(&self, agent_id: &AgentId) -> Option<ConnectionId> {
+        self.registry.live_connection_id(agent_id).await
     }
 
     pub async fn connected_count(&self) -> usize {
@@ -315,6 +323,22 @@ impl ConnectionManager {
         envelope: Envelope,
         request_timeout: Duration,
     ) -> Result<Option<Envelope>, SendError> {
+        self.send_to_with_instance(directory, peer, envelope, request_timeout)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Send an envelope and return both the response (if any) and the
+    /// authoritative [`ConnectionId`] of the physical connection that carried
+    /// the exchange. Used by connection-scoped caches (like capability pulls)
+    /// to reject responses whose connection has since been superseded.
+    pub(crate) async fn send_to_with_instance(
+        &self,
+        directory: &PeerDirectory,
+        peer: &AgentId,
+        envelope: Envelope,
+        request_timeout: Duration,
+    ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
         // A send that collides with cross-dial convergence can fail on a
         // connection that loses the tie-break and is closed moments later
         // (DEC-014). Q-006: failure invalidates the suspect slot, so the
@@ -336,7 +360,7 @@ impl ConnectionManager {
             .send_once(directory, peer, envelope.clone(), deadline)
             .await
         {
-            Ok(response) => Ok(response),
+            Ok(outcome) => Ok(outcome),
             Err(first_error) => {
                 debug!(
                     peer = %peer.as_str(),
@@ -368,8 +392,8 @@ impl ConnectionManager {
         peer: &AgentId,
         envelope: Envelope,
         deadline: Instant,
-    ) -> Result<Option<Envelope>, SendError> {
-        let connection = self.connect_peer(directory, peer, deadline).await?;
+    ) -> Result<(Option<Envelope>, ConnectionId), SendError> {
+        let (instance_id, connection) = self.connect_peer(directory, peer, deadline).await?;
         let result = if envelope.kind.expects_response() {
             send_request(&connection, envelope, &self.local_agent_id, deadline)
                 .await
@@ -387,7 +411,7 @@ impl ConnectionManager {
                 .retire_if_current_connection(peer, &connection, b"send failed on suspect slot")
                 .await;
         }
-        result
+        result.map(|response| (response, instance_id))
     }
 
     /// Dial with a bounded handshake. All awaits before slot installation

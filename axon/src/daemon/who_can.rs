@@ -13,9 +13,10 @@ use serde_json::json;
 use tracing::{debug, warn};
 
 use crate::ipc::{DaemonReply, ServiceMatch, ServiceSummary, bounded_who_can_reply};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, ManifestCache};
 use crate::message::{AgentId, Envelope, MessageKind};
 use crate::peer_directory::PeerTrust;
+use crate::transport::ConnectionId;
 
 use super::DaemonContext;
 
@@ -37,30 +38,32 @@ pub(super) async fn handle(
 
     // Capability data is pulled over live TLS sessions, so only connected
     // enrolled peers are in scope; candidates cannot be messaged at all.
-    let mut connected: Vec<AgentId> = Vec::new();
+    // Snapshot each peer's installed connection ID so reconnects invalidate
+    // superseded cache entries even when no query ran during the gap.
+    let mut connected: Vec<(AgentId, ConnectionId)> = Vec::new();
     for peer in ctx.directory.list().await {
         if peer.trust != PeerTrust::Enrolled {
             continue;
         }
         let agent_id = peer.identity.agent_id().clone();
-        if ctx.transport.has_connection(&agent_id).await {
-            connected.push(agent_id);
+        if let Some(conn_id) = ctx.transport.connection_id(&agent_id).await {
+            connected.push((agent_id, conn_id));
         }
     }
-    connected.sort();
+    connected.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Connection-scoped cache: entries for peers no longer connected (or
-    // revoked) are evicted here, so advisory `services` summaries can never
-    // outlive the connection that produced them.
+    // Connection-scoped cache: entries for disconnected, revoked, or
+    // reconnected peers are evicted here, so advisory `services` summaries
+    // never outlive the installed connection that produced them.
     ctx.manifest_cache.retain_connected(&connected).await;
 
     // Refresh stale or missing entries concurrently; fresh entries answer
     // from cache without waking the network.
     let mut pulls = tokio::task::JoinSet::new();
-    for agent_id in &connected {
+    for (agent_id, conn_id) in &connected {
         if ctx
             .manifest_cache
-            .fresh(agent_id, WHO_CAN_CACHE_TTL)
+            .fresh(agent_id, *conn_id, WHO_CAN_CACHE_TTL)
             .await
             .is_none()
         {
@@ -72,13 +75,23 @@ pub(super) async fn handle(
     let mut unreachable: Vec<String> = Vec::new();
     while let Some(joined) = pulls.join_next().await {
         match joined {
-            Ok(PullOutcome::Manifest(agent_id, manifest)) => {
-                // A pull can outlive its connection snapshot; only cache
-                // manifests for peers still connected right now.
-                if ctx.transport.has_connection(&agent_id).await {
-                    ctx.manifest_cache.insert(agent_id, manifest).await;
-                } else {
-                    debug!(peer = %agent_id, "discarding capability pull for disconnected peer");
+            Ok(PullOutcome::Manifest(agent_id, responding_id, manifest)) => {
+                // A pull can outlive its connection: only cache when the
+                // responding connection is still the peer's installed slot.
+                let current_id = ctx.transport.connection_id(&agent_id).await;
+                if !record_pulled_manifest(
+                    &ctx.manifest_cache,
+                    agent_id.clone(),
+                    responding_id,
+                    current_id,
+                    manifest,
+                )
+                .await
+                {
+                    debug!(
+                        peer = %agent_id,
+                        "discarding capability pull for disconnected or superseded connection"
+                    );
                 }
             }
             Ok(PullOutcome::Declined(agent_id)) => {
@@ -91,8 +104,15 @@ pub(super) async fn handle(
     }
 
     let mut matches: Vec<ServiceMatch> = Vec::new();
-    for agent_id in &connected {
-        let Some(manifest) = ctx.manifest_cache.fresh(agent_id, WHO_CAN_CACHE_TTL).await else {
+    for (agent_id, _) in &connected {
+        let Some(current_id) = ctx.transport.connection_id(agent_id).await else {
+            continue;
+        };
+        let Some(manifest) = ctx
+            .manifest_cache
+            .fresh(agent_id, current_id, WHO_CAN_CACHE_TTL)
+            .await
+        else {
             continue;
         };
         let services = match_services(query.as_deref(), &manifest);
@@ -111,8 +131,25 @@ pub(super) async fn handle(
     bounded_who_can_reply(matches, unreachable, req_id)
 }
 
+/// Insert a pulled manifest only if `responding_id` still matches the peer's
+/// currently installed connection. Returns `true` if cached, `false` if the
+/// pull was discarded as stale.
+pub(super) async fn record_pulled_manifest(
+    cache: &ManifestCache,
+    agent_id: AgentId,
+    responding_id: ConnectionId,
+    current_id: Option<ConnectionId>,
+    manifest: Manifest,
+) -> bool {
+    if current_id != Some(responding_id) {
+        return false;
+    }
+    cache.insert(agent_id, responding_id, manifest).await;
+    true
+}
+
 enum PullOutcome {
-    Manifest(AgentId, Manifest),
+    Manifest(AgentId, ConnectionId, Manifest),
     /// The peer answered but published no usable manifest (e.g. an explicit
     /// `no_manifest` error). Reported as "no services", not unreachable.
     Declined(AgentId),
@@ -128,12 +165,12 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
     );
     match ctx
         .transport
-        .send_to(&ctx.directory, agent_id, envelope, WHO_CAN_PULL_TIMEOUT)
+        .send_to_with_instance(&ctx.directory, agent_id, envelope, WHO_CAN_PULL_TIMEOUT)
         .await
     {
-        Ok(Some(response)) => match response.kind {
+        Ok((Some(response), responding_id)) => match response.kind {
             MessageKind::Response => match response.payload_as::<Manifest>() {
-                Ok(manifest) => PullOutcome::Manifest(agent_id.clone(), manifest),
+                Ok(manifest) => PullOutcome::Manifest(agent_id.clone(), responding_id, manifest),
                 // A `response` whose payload is not a valid manifest is a
                 // failed capability pull, not a declined one.
                 Err(_) => PullOutcome::Unreachable(agent_id.clone()),
@@ -157,7 +194,7 @@ async fn pull_manifest(ctx: &DaemonContext, agent_id: &AgentId) -> PullOutcome {
             }
             _ => PullOutcome::Unreachable(agent_id.clone()),
         },
-        Ok(None) | Err(_) => PullOutcome::Unreachable(agent_id.clone()),
+        Ok((None, _)) | Err(_) => PullOutcome::Unreachable(agent_id.clone()),
     }
 }
 

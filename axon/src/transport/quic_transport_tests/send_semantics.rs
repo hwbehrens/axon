@@ -203,7 +203,7 @@ async fn admission_gate_refuses_and_closes_when_not_enrolled() {
             || true,
         )
         .await;
-    assert!(matches!(admitted, Admission::Existing(_)));
+    assert!(matches!(admitted, Admission::Existing { .. }));
 
     // A refused gate (e.g., revoked between handshake and admission) closes
     // the offered connection and installs nothing.
