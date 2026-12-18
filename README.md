@@ -44,7 +44,7 @@ AXON is purpose-built for agents talking to agents. It's structured, authenticat
 Agent ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON Daemon ←→ [Unix Socket IPC] ←→ Agent
 ```
 
-Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 4.77 MiB RSS with `--disable-mdns`, 5.70 MiB RSS with mDNS enabled, ~0.0% idle CPU, 4.47 MiB binary; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
+Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.36 MiB RSS with `--disable-mdns`, 6.31 MiB RSS with mDNS enabled, ~0.0% idle CPU, 4.61 MiB binary with full hybrid PQC `X25519MLKEM768` + `Ed25519/ML-DSA-65`; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
 
 - **Identity** — Ed25519 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `ed25519.` plus the first 16 bytes of SHA-256(public key), lowercase hex-encoded. Self-signed X.509 cert for QUIC/TLS 1.3.
 - **Discovery** — Bonjour/mDNS finds LAN candidates; candidates remain untrusted until explicitly enrolled.
@@ -258,6 +258,7 @@ Located at `~/.axon/config.yaml` by default (or `<state_root>/config.yaml` when 
 | `name` | `String` | _(none)_ | Optional display name for this agent. |
 | `port` | `u16` | `7100` | QUIC listen port. CLI `--port` overrides this. |
 | `advertise_addr` | `String` | _(none)_ | Optional `host:port` override used by `axon identity` URI output. The CLI accepts both `advertise_addr` (canonical, matching this key and `--list`/JSON output) and the historical `advertise-addr` alias. |
+| `crypto_policy` | `String` | `"hybrid"` | Cryptographic transition policy: `hybrid` (prefers `X25519MLKEM768` + `axon/2` composite Ed25519/ML-DSA-65 while allowing `axon/1` rolling upgrades) or `pqc_only` (strictly enforces hybrid PQC and rejects classical-only key exchanges/peers). CLI `--pqc-only` overrides this. |
 
 Example:
 
@@ -265,6 +266,7 @@ Example:
 name: alice
 port: 7100
 advertise_addr: "alice.tailnet:7100" # optional
+crypto_policy: hybrid                # optional: hybrid | pqc_only
 ```
 
 Legacy `peers:` entries are rejected rather than silently imported. Semantically invalid values are rejected at load even when they deserialize into `u16`/`String`: `port` must be non-zero and `name` must be non-blank. Saves replace `config.yaml` atomically through a same-directory temporary file and rename.

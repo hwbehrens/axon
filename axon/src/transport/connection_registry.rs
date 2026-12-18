@@ -73,6 +73,7 @@ impl RegistryState {
 #[derive(Clone)]
 pub(crate) struct ConnectionRegistry {
     local_agent_id: AgentId,
+    local_pq_agent_id: Option<AgentId>,
     state: Arc<RwLock<RegistryState>>,
 }
 
@@ -95,7 +96,23 @@ impl ConnectionRegistry {
     pub(crate) fn new(local_agent_id: AgentId) -> Self {
         Self {
             local_agent_id,
+            local_pq_agent_id: None,
             state: Arc::new(RwLock::new(RegistryState::default())),
+        }
+    }
+
+    pub(crate) fn with_local_pq_id(mut self, pq_agent_id: AgentId) -> Self {
+        self.local_pq_agent_id = Some(pq_agent_id);
+        self
+    }
+
+    fn local_id_for_peer(&self, peer: &AgentId) -> &AgentId {
+        if peer.is_pqc() {
+            self.local_pq_agent_id
+                .as_ref()
+                .unwrap_or(&self.local_agent_id)
+        } else {
+            &self.local_agent_id
         }
     }
 
@@ -188,7 +205,7 @@ impl ConnectionRegistry {
                     instance_id: incumbent.instance_id,
                 };
             }
-            let preferred = if self.local_agent_id < peer {
+            let preferred = if self.local_id_for_peer(&peer) < &peer {
                 Direction::Outbound
             } else {
                 Direction::Inbound

@@ -111,6 +111,7 @@ async fn run_daemon_inner(
     let crypto_policy = config.effective_crypto_policy(opts.pqc_only);
     let identity = Identity::load_or_generate(&paths)?;
     let local_agent_id = AgentId::parse(identity.agent_id())?;
+    let local_pq_agent_id = AgentId::parse(identity.pq_agent_id())?;
     if crate::message::now_millis() == 0 {
         anyhow::bail!("system clock appears invalid; configure system time before starting AXON");
     }
@@ -120,11 +121,12 @@ async fn run_daemon_inner(
     let directory = load_directory(
         &paths,
         local_agent_id.clone(),
+        local_pq_agent_id.clone(),
         #[cfg(test)]
         save_pause,
     )
     .await?;
-    let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, start).await?;
+    let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, crypto_policy, start).await?;
     let broker = RequestBroker::new(local_agent_id.clone());
     let transport = bind_transport(
         port,
@@ -140,6 +142,7 @@ async fn run_daemon_inner(
     let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
     info!(
         agent_id = %local_agent_id,
+        pq_agent_id = %local_pq_agent_id,
         port = bound_port,
         crypto_policy = %crypto_policy,
         "starting AXON daemon"
@@ -148,6 +151,8 @@ async fn run_daemon_inner(
     let (discovery_rx, mut tasks) = spawn_background_tasks(
         &opts,
         &local_agent_id,
+        &local_pq_agent_id,
+        crypto_policy,
         &identity,
         bound_port,
         cancel.clone(),
@@ -158,6 +163,7 @@ async fn run_daemon_inner(
         transport: transport.clone(),
         broker,
         local_agent_id,
+        local_pq_agent_id,
         counters: Arc::new(Counters::default()),
         start,
         manifest_cache: ManifestCache::new(),
@@ -201,6 +207,7 @@ async fn run_daemon_inner(
 async fn load_directory(
     paths: &AxonPaths,
     local_agent_id: AgentId,
+    local_pq_agent_id: AgentId,
     #[cfg(test)] save_pause: Option<Arc<crate::peer_directory::SavePause>>,
 ) -> Result<PeerDirectory> {
     #[cfg(test)]
@@ -210,18 +217,24 @@ async fn load_directory(
     };
     #[cfg(not(test))]
     let store = PeerStore::new(paths.peers.clone());
-    PeerDirectory::load(local_agent_id, store).await
+    PeerDirectory::load(local_agent_id, store)
+        .await?
+        .with_local_pq_id(local_pq_agent_id)
+        .await
 }
 
 async fn bind_ipc(
     paths: &AxonPaths,
     identity: &Identity,
     config: &Config,
+    crypto_policy: CryptoPolicy,
     start: Instant,
 ) -> Result<(IpcServer, mpsc::Receiver<crate::ipc::CommandEvent>)> {
     let ipc_config = IpcServerConfig {
         agent_id: identity.agent_id().to_string(),
         public_key: identity.public_key_base64().to_string(),
+        pq_agent_id: Some(identity.pq_agent_id().to_string()),
+        crypto_policy: Some(crypto_policy.as_str().to_string()),
         name: config.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_client_queue: MAX_CLIENT_QUEUE,
@@ -296,6 +309,8 @@ async fn bind_transport_inner(params: TransportBindParams<'_>) -> Result<Connect
 fn spawn_background_tasks(
     opts: &DaemonOptions,
     local_agent_id: &AgentId,
+    local_pq_agent_id: &AgentId,
+    crypto_policy: CryptoPolicy,
     identity: &Identity,
     bound_port: u16,
     cancel: CancellationToken,
@@ -309,6 +324,8 @@ fn spawn_background_tasks(
         let advertisement = MdnsAdvertisement {
             agent_id: local_agent_id.clone(),
             pubkey: identity.public_key_base64().to_string(),
+            pq_agent_id: Some(local_pq_agent_id.clone()),
+            crypto_policy,
             port: bound_port,
         };
         tasks.spawn(run_mdns_discovery(advertisement, discovery_tx, cancel));

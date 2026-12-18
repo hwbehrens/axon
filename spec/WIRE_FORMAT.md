@@ -18,7 +18,9 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 AXON is a secure point-to-point messaging protocol over:
 
 - **QUIC** over UDP (via QUIC streams)
-- **TLS 1.3** authentication using **mutual TLS (mTLS)** with **Ed25519** keys
+- **TLS 1.3** with **hybrid post-quantum key exchange (`X25519MLKEM768`, FIPS 203)** and **mutual TLS (mTLS)**:
+  - **`axon/2` (hybrid PQC):** composite **Ed25519 + ML-DSA-65 (FIPS 204)** certificates pinned by full 256-bit `pq1.<52 base32>` Agent IDs, exclusively over `X25519MLKEM768`.
+  - **`axon/1` (legacy transition):** Ed25519 certificates pinned by `ed25519.<32 hex>` Agent IDs (`X25519MLKEM768` preferred, `X25519` fallback; disabled under `crypto_policy: pqc_only`).
 - **JSON** message encoding, delimited by QUIC stream FIN
 - **One application message per QUIC stream** (both uni and bidi)
 
@@ -31,55 +33,46 @@ There are two interfaces with separate normative contracts:
 
 ## 2. Identities and cryptographic binding
 
-### 2.1 Ed25519 key material
+### 2.1 Key material
 
-Each daemon has a long-lived Ed25519 signing keypair.
+Each daemon maintains persistent hybrid signing key material:
 
-- Public key: 32 bytes (Ed25519)
-- Private seed: 32 bytes (Ed25519 seed)
+- **Ed25519:** 32-byte private seed, 32-byte public key.
+- **ML-DSA-65 (NIST FIPS 204):** 32-byte private seed `xi`, 1,952-byte verifying key.
+- **Canonical composite public key blob (1,984 bytes):** `ed25519_pk (32 bytes) || mldsa65_pk (1,952 bytes)`.
 
 ### 2.2 Agent ID derivation (normative)
 
-**Agent ID** is a typed identifier derived from the Ed25519 public key bytes:
+**Hybrid PQC Agent ID (`pq1`, normative for `axon/2`):**
 
-1. Compute `SHA-256(pubkey_bytes)` (32-byte digest).
+1. Compute `SHA-256(b"axon-pq1-identity-v1\0" || ed25519_pk (32 B) || mldsa65_pk (1,952 B))` (full 32-byte / 256-bit digest).
+2. Encode all 32 bytes as **lowercase unpadded RFC 4648 base32** (`[a-z2-7]`, 52 characters; the 4 trailing padding bits MUST be zero).
+3. Prepend the algorithm prefix `pq1.`.
+
+Result: `pq1.` followed by **52 ASCII base32 characters** (total 56 characters; fits inside a single 63-byte DNS label for TLS SNI and provides 128-bit quantum Grover preimage resistance).
+
+**Legacy Ed25519 Agent ID (`ed25519`, normative for `axon/1`):**
+
+1. Compute `SHA-256(ed25519_pk)` (32-byte digest).
 2. Take the **first 16 bytes** of the digest.
 3. Encode as **lowercase hex**, 2 hex chars per byte.
-4. Prepend the algorithm type prefix: `ed25519.`.
-
-Result: `ed25519.` followed by **32 ASCII hex characters** (total 40 characters).
-
-**Example (shape):**
-```
-ed25519.a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4   (length 40)
-```
+4. Prepend `ed25519.` (total 40 characters).
 
 **Conformance:**
-- Implementations **MUST** compute Agent ID exactly as above for Ed25519 keys.
-- Implementations **MUST** include the `ed25519.` type prefix.
-- The separator **MUST** be `.` (dot), not `:` (colon). The dot is used because Agent IDs are passed as TLS SNI server names, and colons are not valid in DNS labels.
-- Implementations **MUST** treat the hex portion as case-insensitive for comparison, but **MUST** emit lowercase hex.
-- The type prefix enables future algorithm agility. Implementations encountering an unknown type prefix **MUST** reject the peer.
+- Implementations **MUST** compute both Agent ID formats exactly as above, emit canonical lowercase encodings, reject non-canonical base32 padding bits, and reject unknown prefixes.
+- The separator **MUST** be `.` (dot) so Agent IDs are valid DNS names for TLS SNI.
 
-### 2.3 QUIC/TLS certificate (normative properties)
+### 2.3 QUIC/TLS certificates, key exchange, and composite signatures (normative)
 
-Each daemon presents a (self-signed) X.509 certificate whose **SubjectPublicKeyInfo** contains the Ed25519 public key.
-
-- The certificate is *ephemeral per process start* (regenerated), but the underlying Ed25519 keypair is persistent.
-- The certificate **MUST** contain the Ed25519 public key that corresponds to the daemon's persistent identity key.
-
-The reference implementation uses:
-- X.509 CommonName: `axon-<agent_id>`
-- SAN/DNS name includes `"localhost"` (not used for peer identity)
-- Signature algorithm: Ed25519
-
-Other implementations do **not** need to match CN/SAN values, but they **MUST**:
-- Provide an X.509 cert containing the correct Ed25519 public key.
-- Support mTLS and enforce the peer-validation rules below.
+- **Key exchange (`X25519MLKEM768`):** Implementations **MUST** support IETF `draft-ietf-tls-ecdhe-mlkem` `NamedGroup::X25519MLKEM768` (`0x11ec`): 1,216-byte client share (`mlkem768_ek (1184) || x25519_pk (32)`), 1,120-byte server share (`mlkem768_ct (1088) || x25519_pk (32)`), 64-byte shared secret (`mlkem768_ss (32) || x25519_ss (32)`). Connections to `pq1.*` peers and all connections under `crypto_policy: pqc_only` **MUST** require `X25519MLKEM768` with no classical fallback.
+- **Composite X.509v3 certificate (`axon/2`):** Ephemeral self-signed X.509v3 DER certificate whose `SubjectPublicKeyInfo` uses IETF LAMPS composite OID `1.3.6.1.5.5.7.6.48` (`id-MLDSA65-Ed25519-SHA512`), absent algorithm parameters, 0 unused BIT STRING bits, and the 1,984-byte composite public key blob.
+- **Composite TLS 1.3 signature (`axon/2`):** Private-use `SignatureScheme` `0xfe09` (RFC 8446 §4.2.3). Wire signature is 3,373 bytes: `ed25519_sig (64 B) || mldsa65_sig (3,309 B)`, where Ed25519 signs `b"axon-pq1-tls13-v1\0" || message` and ML-DSA-65 signs `message` with FIPS 204 context `b"axon-pq1-tls13-v1"`. Verifiers **MUST** require both component signatures to verify.
+- **Legacy X.509v3 certificate (`axon/1`):** Ephemeral self-signed Ed25519 certificate (RFC 8410 SPKI OID `1.3.101.112`, absent parameters, 0 unused bits, 32-byte key). Used only when `crypto_policy: hybrid` and peers enroll an `ed25519.*` identity.
 
 ### 2.4 ALPN (normative)
 
-Both client and server **MUST** advertise the ALPN protocol token `axon/1` during the TLS handshake. A connection **MUST** be rejected if ALPN negotiation fails (i.e., the peer does not offer a compatible token). Future protocol revisions will use new tokens (e.g., `axon/2`).
+- Under `crypto_policy: hybrid`, servers **MUST** advertise `["axon/2", "axon/1"]`; clients dialing `pq1.*` peers **MUST** advertise `["axon/2"]` exclusively and clients dialing `ed25519.*` peers **MUST** advertise `["axon/1"]`.
+- Under `crypto_policy: pqc_only`, both clients and servers **MUST** advertise `["axon/2"]` exclusively and reject `axon/1` peers.
 
 ---
 
@@ -414,8 +407,9 @@ The local Unix-domain-socket protocol is normatively specified only by [`IPC.md`
 
 | Key | Value | Format |
 |-----|-------|--------|
-| `agent_id` | Agent ID | Typed agent ID (e.g. `ed25519.<32 hex chars>`) |
-| `pubkey` | Ed25519 public key | Standard base64 (RFC 4648), no whitespace |
+| `pq_agent_id` | Hybrid PQC Agent ID | Typed `pq1.<52 base32 chars>` (256-bit fingerprint pin) |
+| `agent_id` | Agent ID | `pq1.<52 base32 chars>` under `pqc_only`, or legacy `ed25519.<32 hex chars>` under `hybrid` |
+| `pubkey` | Legacy Ed25519 public key | Standard base64 (RFC 4648), no whitespace (omitted under `pqc_only`) |
 
 ### 11.3 Staleness and refresh
 

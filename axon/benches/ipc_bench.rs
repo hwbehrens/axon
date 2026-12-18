@@ -140,6 +140,8 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
         info: WhoamiInfo {
             agent_id: format!("ed25519.{}", "a".repeat(32)),
             public_key: "cHVia2V5".to_string(),
+            pq_agent_id: None,
+            crypto_policy: Some("hybrid".to_string()),
             name: Some("bench-agent".to_string()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: 321,

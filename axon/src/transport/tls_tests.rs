@@ -49,6 +49,7 @@ fn make_test_client_verifier() -> PeerClientCertVerifier {
     PeerClientCertVerifier {
         state: make_verifier_state(pin_map([]), pair_request_tx),
         roots: vec![],
+        crypto_policy: CryptoPolicy::Hybrid,
     }
 }
 
@@ -71,10 +72,12 @@ fn verifier_supported_schemes_include_ed25519() {
     );
     assert!(
         client_schemes.contains(&SignatureScheme::ED25519),
-        "client verifier must support Ed25519"
+        "hybrid client verifier must support Ed25519"
     );
-    // Both should return the same schemes (delegating to the same provider)
-    assert_eq!(server_schemes, client_schemes);
+    assert!(
+        client_schemes.contains(&HYBRID_ED25519_MLDSA65_SCHEME),
+        "hybrid client verifier must support composite Ed25519+ML-DSA-65"
+    );
 }
 
 #[test]
@@ -82,17 +85,21 @@ fn verifier_supported_schemes_are_ed25519_only() {
     ensure_crypto_provider();
 
     let server_verifier = make_test_verifier();
-    let client_verifier = make_test_client_verifier();
+    let pqc_only_client_verifier = PeerClientCertVerifier {
+        state: make_verifier_state(pin_map([]), broadcast::channel(8).0),
+        roots: vec![],
+        crypto_policy: CryptoPolicy::PqcOnly,
+    };
 
     assert_eq!(
         server_verifier.supported_verify_schemes(),
         vec![SignatureScheme::ED25519],
-        "AXON pins Ed25519 identity certs exclusively"
+        "legacy server verifier pins Ed25519 exclusively"
     );
     assert_eq!(
-        client_verifier.supported_verify_schemes(),
-        vec![SignatureScheme::ED25519],
-        "AXON pins Ed25519 identity certs exclusively"
+        pqc_only_client_verifier.supported_verify_schemes(),
+        vec![HYBRID_ED25519_MLDSA65_SCHEME],
+        "pqc_only client verifier accepts composite Ed25519+ML-DSA-65 exclusively"
     );
 }
 
@@ -298,6 +305,7 @@ fn client_verifier_accepts_uppercase_pinning_snapshot_key() {
     let verifier = PeerClientCertVerifier {
         state: make_verifier_state(pubkey_map, broadcast::channel(8).0),
         roots: vec![],
+        crypto_policy: CryptoPolicy::Hybrid,
     };
     let cert_der = CertificateDer::from(cert.cert_der);
 

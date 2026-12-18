@@ -22,7 +22,8 @@ Subsystem-specific concurrency and dependency invariants are documented in `//!`
 
 ## Load-Bearing Invariants
 
-- **Agent ID derivation:** `ed25519.` + first 16 bytes of `SHA-256(pubkey)` (32 lowercase hex chars). Authenticated peer identity always comes from the verified TLS certificate, never wire claims.
+- **Agent ID derivation:** Hybrid PQC (`pq1.<52 lowercase base32>`) commits to full 256-bit `SHA-256("axon-pq1-identity-v1\0" || ed25519_pk || mldsa65_pk)` (128-bit quantum preimage resistance); legacy `ed25519.<32 lowercase hex>` commits to the first 16 bytes of `SHA-256(ed25519_pk)`. Authenticated peer identity always comes from the verified TLS certificate, never wire claims.
+- **Hybrid PQC & `CryptoPolicy`:** `axon/2` connections strictly require `X25519MLKEM768` (FIPS 203) + composite Ed25519 + ML-DSA-65 (FIPS 204) TLS 1.3 authentication. Under `crypto_policy: pqc_only` (`--pqc-only`), classical `axon/1` / `X25519` / `ed25519.*` peers are rejected at enrollment, discovery, dial, and accept time.
 - **Intentional peer pinning:** mDNS creates untrusted candidates only; explicit IPC enrollment (`add_peer`) is the sole path into TLS pinning. Revocation persists `peers.json` before transport teardown via `ConnectionManager::revoke_peer`.
 - **Locator conflicts fail closed:** conflicting observations are quarantined and never dialed; address reuse never evicts a trusted identity.
 - **Connection generations & capabilities:** each peer has one active QUIC slot; losers are closed, stale attempt/teardown outcomes cannot clear a newer generation, and remote `ManifestCache` entries are scoped to `(AgentId, ConnectionId)`.

@@ -56,15 +56,25 @@ async fn test_node() -> TestNode {
 }
 
 fn new_endpoint(node: &TestNode) -> quinn::Endpoint {
-    let (endpoint, _, _) = build_endpoint(
+    let built = build_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         &node.identity.make_quic_certificate().expect("cert"),
+        &node
+            .identity
+            .make_hybrid_quic_certificate()
+            .expect("hybrid cert"),
         node.directory.pinning_snapshot(),
         Duration::from_secs(5),
         Duration::from_secs(30),
         crate::config::CryptoPolicy::Hybrid,
     )
     .expect("endpoint");
+    let mut endpoint = built.endpoint;
+    endpoint.set_default_client_config(
+        built
+            .legacy_client_config
+            .expect("hybrid policy provides legacy client config"),
+    );
     endpoint
 }
 

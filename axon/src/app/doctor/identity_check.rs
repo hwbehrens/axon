@@ -13,38 +13,52 @@ pub(super) fn check_identity(
     args: &DoctorArgs,
     report: &mut DoctorReport,
 ) -> Result<()> {
-    match inspect_identity_key(&paths.identity_key)? {
-        IdentityKeyStatus::Valid => {
+    let ed_status = inspect_identity_key(&paths.identity_key)?;
+    let pqc_status = inspect_identity_key(&paths.pqc_identity_key)?;
+
+    match (ed_status, pqc_status) {
+        (IdentityKeyStatus::Valid, IdentityKeyStatus::Valid) => {
             report.add_check(
                 "identity",
                 true,
                 false,
-                "identity.key is valid base64 seed".to_string(),
+                "identity.key and identity.pqc.key are valid base64 seeds".to_string(),
             );
         }
-        IdentityKeyStatus::Missing => {
+        (IdentityKeyStatus::Missing, IdentityKeyStatus::Missing)
+        | (IdentityKeyStatus::Valid, IdentityKeyStatus::Missing)
+        | (IdentityKeyStatus::Missing, IdentityKeyStatus::Valid) => {
             if args.fix {
                 let identity = Identity::load_or_generate(paths)?;
                 report.add_fix(
                     "identity_generate",
-                    format!("generated new identity ({})", identity.agent_id()),
+                    format!(
+                        "generated identity ({} / {})",
+                        identity.pq_agent_id(),
+                        identity.agent_id()
+                    ),
                 );
                 report.add_check(
                     "identity",
                     true,
                     true,
-                    format!("generated new identity ({})", identity.agent_id()),
+                    format!(
+                        "generated identity ({} / {})",
+                        identity.pq_agent_id(),
+                        identity.agent_id()
+                    ),
                 );
             } else {
                 report.add_check(
                     "identity",
                     false,
                     true,
-                    "identity.key missing (run `axon doctor --fix` to generate)".to_string(),
+                    "identity key material missing (run `axon doctor --fix` to generate)"
+                        .to_string(),
                 );
             }
         }
-        IdentityKeyStatus::Invalid(reason) => {
+        (IdentityKeyStatus::Invalid(reason), _) | (_, IdentityKeyStatus::Invalid(reason)) => {
             if args.fix && args.rekey {
                 let backups = backup_identity_files(paths)?;
                 let identity = Identity::load_or_generate(paths)?;
@@ -56,7 +70,8 @@ pub(super) fn check_identity(
                 report.add_fix(
                     "identity_rekey",
                     format!(
-                        "rekeyed identity after unrecoverable key ({backup_summary}) ({})",
+                        "rekeyed identity after unrecoverable key ({backup_summary}) ({} / {})",
+                        identity.pq_agent_id(),
                         identity.agent_id()
                     ),
                 );
@@ -65,7 +80,8 @@ pub(super) fn check_identity(
                     true,
                     true,
                     format!(
-                        "unrecoverable key replaced with fresh identity ({})",
+                        "unrecoverable key replaced with fresh identity ({} / {})",
+                        identity.pq_agent_id(),
                         identity.agent_id()
                     ),
                 );
@@ -75,7 +91,7 @@ pub(super) fn check_identity(
                     false,
                     true,
                     format!(
-                        "unrecoverable identity.key: {reason}; run `axon doctor --fix --rekey` to back up and regenerate identity"
+                        "unrecoverable identity key: {reason}; run `axon doctor --fix --rekey` to back up and regenerate identity"
                     ),
                 );
             }
@@ -88,14 +104,16 @@ pub(super) fn check_identity(
 fn backup_identity_files(paths: &AxonPaths) -> Result<Vec<String>> {
     let mut backups = Vec::new();
 
-    if fs::symlink_metadata(&paths.identity_key).is_ok() {
-        let backup = backup_file_with_timestamp(&paths.identity_key)?;
-        backups.push(backup.display().to_string());
-    }
-
-    if fs::symlink_metadata(&paths.identity_pub).is_ok() {
-        let backup = backup_file_with_timestamp(&paths.identity_pub)?;
-        backups.push(backup.display().to_string());
+    for path in [
+        &paths.identity_key,
+        &paths.identity_pub,
+        &paths.pqc_identity_key,
+        &paths.pqc_identity_pub,
+    ] {
+        if fs::symlink_metadata(path).is_ok() {
+            let backup = backup_file_with_timestamp(path)?;
+            backups.push(backup.display().to_string());
+        }
     }
 
     Ok(backups)

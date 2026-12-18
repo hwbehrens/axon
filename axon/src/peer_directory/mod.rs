@@ -43,6 +43,7 @@ pub const OBSERVATION_STALE_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct PeerDirectory {
     local_agent_id: AgentId,
+    local_pq_agent_id: Option<AgentId>,
     state: Arc<RwLock<DirectoryState>>,
     /// Published pin/enrollment snapshot. Long-lived consumers (the TLS
     /// verifiers, the connection-admission gate) capture the
@@ -82,11 +83,30 @@ impl PeerDirectory {
         let pins = PinningSnapshotHandle::from_snapshot(state.pinning_snapshot());
         Ok(Self {
             local_agent_id,
+            local_pq_agent_id: None,
             state: Arc::new(RwLock::new(state)),
             pins,
             store: Arc::new(SaveMutex::new(store)),
             persist_tasks: TaskTracker::new(),
         })
+    }
+
+    /// Attach the local daemon's hybrid `pq1.*` Agent ID so self-observations
+    /// and self-enrollment checks reject both local identities.
+    pub async fn with_local_pq_id(mut self, pq_agent_id: AgentId) -> Result<Self> {
+        if self.state.read().await.enrolled.contains_key(&pq_agent_id) {
+            bail!("peer store cannot enroll the local Agent ID {pq_agent_id}");
+        }
+        self.local_pq_agent_id = Some(pq_agent_id);
+        Ok(self)
+    }
+
+    fn is_local_agent(&self, agent_id: &AgentId) -> bool {
+        agent_id == &self.local_agent_id
+            || self
+                .local_pq_agent_id
+                .as_ref()
+                .is_some_and(|local_pq| local_pq == agent_id)
     }
 
     /// Read-only handle to the published pin/enrollment snapshot.
@@ -96,7 +116,7 @@ impl PeerDirectory {
 
     pub async fn observe(&self, observation: PeerObservation) -> ObserveOutcome {
         let agent_id = observation.identity.agent_id();
-        if agent_id == &self.local_agent_id {
+        if self.is_local_agent(agent_id) {
             return ObserveOutcome::IgnoredSelf;
         }
 
@@ -194,7 +214,7 @@ impl PeerDirectory {
         identity: PeerIdentity,
         locators: Vec<PeerLocator>,
     ) -> Result<PeerIdentity, DirectoryError> {
-        if identity.agent_id() == &self.local_agent_id {
+        if self.is_local_agent(identity.agent_id()) {
             return Err(DirectoryError::LocalAgentId(identity.agent_id().clone()));
         }
         self.commit_persistent(move |current| enroll_plan(current, &identity, &locators))

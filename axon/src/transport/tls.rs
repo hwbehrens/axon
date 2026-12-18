@@ -10,16 +10,24 @@ use rustls::DistinguishedName;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio::sync::broadcast;
 use tracing::debug;
 use webpki::{EndEntityCert, Error as WebpkiError};
 
 use crate::config::CryptoPolicy;
-use crate::identity::QuicCertificate;
+use crate::identity::{
+    HybridQuicCertificate, QuicCertificate, extract_hybrid_pubkey_from_cert_der,
+    extract_subject_dn_from_cert_der as extract_subject_dn,
+};
 use crate::message::{AgentId, Envelope};
 use crate::peer_directory::PinningSnapshotHandle;
 use crate::transport::PairRequest;
 
+use super::hybrid_tls::{
+    HYBRID_ED25519_MLDSA65_SCHEME, build_hybrid_certified_key, verify_hybrid_tls13_signature,
+};
 use super::pqc_kx;
 
 static CRYPTO_PROVIDER: OnceLock<()> = OnceLock::new();
@@ -36,22 +44,61 @@ fn canonicalize_agent_id(input: &str) -> Option<String> {
     AgentId::parse(input).ok().map(|id| id.to_string())
 }
 
+pub(crate) struct BuiltEndpoint {
+    pub(crate) endpoint: quinn::Endpoint,
+    pub(crate) hybrid_client_config: quinn::ClientConfig,
+    pub(crate) legacy_client_config: Option<quinn::ClientConfig>,
+    pub(crate) inbound_tx: broadcast::Sender<Arc<Envelope>>,
+    pub(crate) pair_request_tx: broadcast::Sender<PairRequest>,
+}
+
+#[derive(Debug)]
+struct DualCertResolver {
+    hybrid: Arc<CertifiedKey>,
+    legacy: Option<Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for DualCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if client_hello
+            .signature_schemes()
+            .contains(&HYBRID_ED25519_MLDSA65_SCHEME)
+        {
+            return Some(self.hybrid.clone());
+        }
+        self.legacy.clone()
+    }
+}
+
+fn build_ed25519_certified_key(cert: &QuicCertificate) -> Result<Arc<CertifiedKey>> {
+    let key_der = PrivatePkcs8KeyDer::from(cert.key_der.as_slice());
+    let signing_key = rustls::crypto::ring::sign::any_eddsa_type(&key_der)
+        .map_err(|err| anyhow!("failed loading Ed25519 TLS signing key: {err}"))?;
+    Ok(Arc::new(CertifiedKey::new(
+        vec![CertificateDer::from(cert.cert_der.clone())],
+        signing_key,
+    )))
+}
+
 pub(crate) fn build_endpoint(
     bind_addr: SocketAddr,
     cert: &QuicCertificate,
+    hybrid_cert: &HybridQuicCertificate,
     expected_pubkeys: PinningSnapshotHandle,
     keepalive: Duration,
     idle_timeout: Duration,
     crypto_policy: CryptoPolicy,
-) -> Result<(
-    quinn::Endpoint,
-    broadcast::Sender<Arc<Envelope>>,
-    broadcast::Sender<PairRequest>,
-)> {
+) -> Result<BuiltEndpoint> {
     ensure_crypto_provider();
-    let provider = pqc_kx::crypto_provider(crypto_policy);
+    let server_provider = pqc_kx::crypto_provider(crypto_policy);
+    let pqc_provider = pqc_kx::crypto_provider(CryptoPolicy::PqcOnly);
 
-    let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
+    let hybrid_key = build_hybrid_certified_key(hybrid_cert);
+    let legacy_key = if crypto_policy == CryptoPolicy::Hybrid {
+        Some(build_ed25519_certified_key(cert)?)
+    } else {
+        None
+    };
 
     let (pair_request_tx, _) = broadcast::channel(512);
     let verifier_state = PeerVerifierState {
@@ -60,25 +107,36 @@ pub(crate) fn build_endpoint(
         pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
 
-    let subject_dn = extract_subject_dn_from_cert_der(&cert.cert_der)
-        .context("failed to extract certificate subject for mTLS")?;
+    let mut roots = vec![
+        extract_subject_dn(&hybrid_cert.cert_der)
+            .context("failed to extract hybrid certificate subject for mTLS")?,
+    ];
+    if crypto_policy == CryptoPolicy::Hybrid {
+        roots.push(
+            extract_subject_dn(&cert.cert_der)
+                .context("failed to extract legacy certificate subject for mTLS")?,
+        );
+    }
+
     let mtls_verifier = PeerClientCertVerifier {
         state: verifier_state.clone(),
-        roots: vec![subject_dn],
+        roots,
+        crypto_policy,
     };
+    let server_resolver = Arc::new(DualCertResolver {
+        hybrid: hybrid_key.clone(),
+        legacy: legacy_key.clone(),
+    });
 
-    // Construct each PrivatePkcs8KeyDer right when consumed by rustls so
-    // earlier errors cannot drop an unconsumed DER copy.
-    let mut rustls_server = rustls::ServerConfig::builder_with_provider(provider.clone())
+    let mut rustls_server = rustls::ServerConfig::builder_with_provider(server_provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("failed to configure TLS 1.3 server protocol version")?
         .with_client_cert_verifier(Arc::new(mtls_verifier))
-        .with_single_cert(
-            cert_chain.clone(),
-            PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec()).into(),
-        )
-        .context("failed to build rustls server config")?;
-    rustls_server.alpn_protocols = vec![b"axon/1".to_vec()];
+        .with_cert_resolver(server_resolver);
+    rustls_server.alpn_protocols = match crypto_policy {
+        CryptoPolicy::Hybrid => vec![b"axon/2".to_vec(), b"axon/1".to_vec()],
+        CryptoPolicy::PqcOnly => vec![b"axon/2".to_vec()],
+    };
     rustls_server.max_early_data_size = 0;
 
     let quic_server_config = QuicServerConfig::try_from(rustls_server)
@@ -91,12 +149,31 @@ pub(crate) fn build_endpoint(
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
-    let client_config =
-        build_client_config(provider, cert_chain, cert, verifier_state, transport_config)?;
-    endpoint.set_default_client_config(client_config);
+    let hybrid_client_config = build_hybrid_client_config(
+        pqc_provider,
+        hybrid_key,
+        verifier_state.clone(),
+        transport_config.clone(),
+    )?;
+    let legacy_client_config = match legacy_key {
+        Some(legacy_key) => Some(build_legacy_client_config(
+            server_provider,
+            legacy_key,
+            verifier_state,
+            transport_config,
+        )?),
+        None => None,
+    };
+    endpoint.set_default_client_config(hybrid_client_config.clone());
 
     let (inbound_tx, _) = broadcast::channel(512);
-    Ok((endpoint, inbound_tx, pair_request_tx))
+    Ok(BuiltEndpoint {
+        endpoint,
+        hybrid_client_config,
+        legacy_client_config,
+        inbound_tx,
+        pair_request_tx,
+    })
 }
 
 fn build_transport_config(
@@ -113,30 +190,49 @@ fn build_transport_config(
     Arc::new(config)
 }
 
-fn build_client_config(
+fn build_hybrid_client_config(
     provider: Arc<rustls::crypto::CryptoProvider>,
-    cert_chain: Vec<CertificateDer<'static>>,
-    cert: &QuicCertificate,
+    hybrid_key: Arc<CertifiedKey>,
     verifier_state: PeerVerifierState,
     transport_config: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig> {
     let mut rustls_client = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .context("failed to configure TLS 1.3 client protocol version")?
+        .context("failed to configure TLS 1.3 hybrid client")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(HybridServerCertVerifier {
+            state: verifier_state,
+        }))
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(hybrid_key)));
+    rustls_client.alpn_protocols = vec![b"axon/2".to_vec()];
+    rustls_client.enable_early_data = false;
+
+    let quic_client_config = QuicClientConfig::try_from(rustls_client)
+        .context("failed to build hybrid QUIC client config")?;
+    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
+    client_config.transport_config(transport_config);
+    Ok(client_config)
+}
+
+fn build_legacy_client_config(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    legacy_key: Arc<CertifiedKey>,
+    verifier_state: PeerVerifierState,
+    transport_config: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ClientConfig> {
+    let mut rustls_client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("failed to configure TLS 1.3 legacy client")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
             state: verifier_state,
         }))
-        .with_client_auth_cert(
-            cert_chain,
-            PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec()).into(),
-        )
-        .context("failed to configure client mTLS certificate")?;
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(legacy_key)));
     rustls_client.alpn_protocols = vec![b"axon/1".to_vec()];
     rustls_client.enable_early_data = false;
 
     let quic_client_config = QuicClientConfig::try_from(rustls_client)
-        .context("failed to build QUIC client config from rustls")?;
+        .context("failed to build legacy QUIC client config")?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
     client_config.transport_config(transport_config);
     Ok(client_config)
@@ -159,6 +255,7 @@ impl PeerVerifierState {
         role: &str,
         agent_id: &str,
         cert_pubkey_b64: &str,
+        allow_fingerprint_only: bool,
     ) -> std::result::Result<(), rustls::Error> {
         // Release the pinning snapshot read lock immediately after lookup so
         // rate-limiting and broadcast never block enrollment/revocation writes.
@@ -169,6 +266,9 @@ impl PeerVerifierState {
             expected.get(agent_id).cloned()
         };
         if let Some(expected_pubkey_b64) = expected_pubkey {
+            if allow_fingerprint_only && expected_pubkey_b64.is_empty() {
+                return Ok(());
+            }
             if cert_pubkey_b64 != expected_pubkey_b64 {
                 return Err(rustls::Error::General(format!(
                     "{role} cert public key mismatch against enrolled pin"
@@ -180,7 +280,11 @@ impl PeerVerifierState {
                 &self.pair_request_tx,
                 &self.pair_request_seen,
                 agent_id,
-                cert_pubkey_b64,
+                if allow_fingerprint_only {
+                    ""
+                } else {
+                    cert_pubkey_b64
+                },
             );
             Err(rustls::Error::General(format!(
                 "rejecting unknown {role} peer {agent_id}: no enrolled public key. \
@@ -190,6 +294,14 @@ impl PeerVerifierState {
     }
 }
 
+/// Strict hybrid PQC server certificate verifier (`axon/2`): accepts ONLY
+/// composite Ed25519 + ML-DSA-65 certificates pinned by 256-bit `pq1.*` ID.
+#[derive(Debug)]
+struct HybridServerCertVerifier {
+    state: PeerVerifierState,
+}
+
+/// Legacy classical Ed25519 server certificate verifier (`axon/1`).
 #[derive(Debug)]
 struct PeerCertVerifier {
     state: PeerVerifierState,
@@ -199,6 +311,7 @@ struct PeerCertVerifier {
 struct PeerClientCertVerifier {
     state: PeerVerifierState,
     roots: Vec<DistinguishedName>,
+    crypto_policy: CryptoPolicy,
 }
 
 const PAIR_REQUEST_LOG_WINDOW: Duration = Duration::from_secs(30);
@@ -288,6 +401,61 @@ fn verify_ed25519_tls13_signature(
     )
 }
 
+impl ServerCertVerifier for HybridServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let expected_raw = server_name.to_str();
+        let expected_agent_id = canonicalize_agent_id(&expected_raw).ok_or_else(|| {
+            rustls::Error::General(format!(
+                "invalid expected server agent_id in SNI: {expected_raw}"
+            ))
+        })?;
+        let pubkeys = extract_hybrid_pubkey_from_cert_der(end_entity.as_ref()).map_err(|err| {
+            rustls::Error::General(format!("failed parsing hybrid server cert: {err}"))
+        })?;
+        let derived = AgentId::from_hybrid_pubkey_bytes(&pubkeys.ed25519, &pubkeys.mldsa65)
+            .map_err(|err| rustls::Error::General(format!("failed deriving pq1 id: {err}")))?
+            .to_string();
+        if derived != expected_agent_id {
+            return Err(rustls::Error::General(
+                "hybrid server cert public key does not match expected pq1 agent_id".to_string(),
+            ));
+        }
+        let pubkey_b64 = STANDARD.encode(pubkeys.to_blob());
+        self.state
+            .check_enrolled_pin("server", &expected_agent_id, &pubkey_b64, true)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 not supported".to_string()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        verify_hybrid_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![HYBRID_ED25519_MLDSA65_SCHEME]
+    }
+}
+
 impl ServerCertVerifier for PeerCertVerifier {
     fn verify_server_cert(
         &self,
@@ -318,7 +486,7 @@ impl ServerCertVerifier for PeerCertVerifier {
         }
 
         self.state
-            .check_enrolled_pin("server", &expected_agent_id, &cert_key_b64)?;
+            .check_enrolled_pin("server", &expected_agent_id, &cert_key_b64, false)?;
 
         Ok(ServerCertVerified::assertion())
     }
@@ -361,6 +529,22 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        if let Ok(pubkeys) = extract_hybrid_pubkey_from_cert_der(end_entity.as_ref()) {
+            let agent_id = AgentId::from_hybrid_pubkey_bytes(&pubkeys.ed25519, &pubkeys.mldsa65)
+                .map_err(|err| rustls::Error::General(format!("failed deriving pq1 id: {err}")))?
+                .to_string();
+            let pubkey_b64 = STANDARD.encode(pubkeys.to_blob());
+            self.state
+                .check_enrolled_pin("client", &agent_id, &pubkey_b64, true)?;
+            return Ok(ClientCertVerified::assertion());
+        }
+
+        if self.crypto_policy == CryptoPolicy::PqcOnly {
+            return Err(rustls::Error::General(
+                "classical client certificate rejected under crypto_policy=pqc_only".to_string(),
+            ));
+        }
+
         let cert_key =
             extract_ed25519_pubkey_from_cert_der(end_entity.as_ref()).map_err(|err| {
                 rustls::Error::General(format!("failed parsing client cert key: {err}"))
@@ -369,7 +553,7 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         let agent_id = derive_agent_id_from_pubkey_bytes(&cert_key);
 
         self.state
-            .check_enrolled_pin("client", &agent_id, &cert_pubkey_b64)?;
+            .check_enrolled_pin("client", &agent_id, &cert_pubkey_b64, false)?;
 
         Ok(ClientCertVerified::assertion())
     }
@@ -389,11 +573,25 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme == HYBRID_ED25519_MLDSA65_SCHEME {
+            return verify_hybrid_tls13_signature(message, cert, dss);
+        }
+        if self.crypto_policy == CryptoPolicy::PqcOnly {
+            return Err(rustls::Error::General(
+                "classical TLS 1.3 signature rejected under crypto_policy=pqc_only".to_string(),
+            ));
+        }
         verify_ed25519_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![rustls::SignatureScheme::ED25519]
+        match self.crypto_policy {
+            CryptoPolicy::Hybrid => vec![
+                HYBRID_ED25519_MLDSA65_SCHEME,
+                rustls::SignatureScheme::ED25519,
+            ],
+            CryptoPolicy::PqcOnly => vec![HYBRID_ED25519_MLDSA65_SCHEME],
+        }
     }
 }
 
@@ -433,13 +631,6 @@ pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<[u8; 32]>
     let mut out = [0u8; 32];
     out.copy_from_slice(&spki_bytes[ED25519_SPKI_PREFIX.len()..]);
     Ok(out)
-}
-
-fn extract_subject_dn_from_cert_der(cert_der: &[u8]) -> Result<DistinguishedName> {
-    let der = CertificateDer::from(cert_der);
-    let cert = EndEntityCert::try_from(&der)
-        .map_err(|err| anyhow!("failed to parse certificate DER: {err:?}"))?;
-    Ok(DistinguishedName::in_sequence(cert.subject()))
 }
 
 pub(crate) fn derive_agent_id_from_pubkey_bytes(pubkey: &[u8]) -> String {

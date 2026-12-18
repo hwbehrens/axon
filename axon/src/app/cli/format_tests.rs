@@ -68,6 +68,8 @@ fn whoami_renderer_prints_name_or_unset() {
     let named = render_whoami_human(&WhoamiReply {
         agent_id: "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         public_key: "Zm9v".to_string(),
+        pq_agent_id: Some("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+        crypto_policy: Some("hybrid".to_string()),
         name: Some("alice".to_string()),
         version: "0.1.0".to_string(),
         uptime_secs: 1,
@@ -77,6 +79,8 @@ fn whoami_renderer_prints_name_or_unset() {
     let unnamed = render_whoami_human(&WhoamiReply {
         agent_id: "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         public_key: "Zm9v".to_string(),
+        pq_agent_id: None,
+        crypto_policy: None,
         name: None,
         version: "0.1.0".to_string(),
         uptime_secs: 1,

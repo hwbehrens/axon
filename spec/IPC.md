@@ -114,8 +114,10 @@ truncated listing is not an error; clients MUST NOT treat it as complete.
 ```
 
 ```json
-{"ok":true,"uptime_secs":3600,"peers_connected":1,"messages_sent":42,"messages_received":38}
+{"ok":true,"uptime_secs":3600,"peers_connected":1,"messages_sent":42,"messages_received":38,"crypto_policy":"hybrid"}
 ```
+
+`crypto_policy` is `"hybrid"` or `"pqc_only"` (omitted by older v1 daemons).
 
 ### 4.4 `whoami`
 
@@ -124,22 +126,24 @@ truncated listing is not an error; clients MUST NOT treat it as complete.
 ```
 
 ```json
-{"ok":true,"agent_id":"ed25519.a1b2...","public_key":"<base64>","name":"agent-name","version":"0.8.0","uptime_secs":3600}
+{"ok":true,"agent_id":"ed25519.a1b2...","public_key":"<base64>","pq_agent_id":"pq1.<52 base32>","crypto_policy":"hybrid","name":"agent-name","version":"0.8.0","uptime_secs":3600}
 ```
 
-`name` is omitted when unset.
+`name`, `pq_agent_id`, and `crypto_policy` are omitted when unavailable.
 
 ### 4.5 `add_peer`
 
 Intentionally enroll either a currently observed candidate or an out-of-band peer token. Exactly one of `agent_id` and `token` MUST be present.
 
 ```json
-{"cmd":"add_peer","agent_id":"ed25519.a1b2..."}
+{"cmd":"add_peer","agent_id":"pq1.<52 base32>"}
 ```
 
 ```json
-{"cmd":"add_peer","token":"axon://<pubkey-base64url>@<host-or-ip>:7100"}
+{"cmd":"add_peer","token":"axon://pq1.<52 base32>@<host-or-ip>:7100"}
 ```
+
+Legacy classical tokens (`axon://<pubkey-base64url>@<host-or-ip>:7100`) and `ed25519.*` candidate IDs remain accepted under `crypto_policy: hybrid` and are rejected with `invalid_command` under `crypto_policy: pqc_only`.
 
 The daemon validates Agent ID/public-key binding and locator syntax, atomically persists the complete next peer-store snapshot, commits the PeerDirectory transition, and only then reports success:
 

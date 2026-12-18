@@ -53,7 +53,11 @@ fn identity_flags_parse_json_and_addr() {
     let cli = Cli::try_parse_from(["axon", "identity", "--json", "--addr", "10.0.0.7:7100"])
         .expect("parse identity flags");
     match cli.command {
-        Commands::Identity { json, addr } => {
+        Commands::Identity {
+            json,
+            addr,
+            legacy: false,
+        } => {
             assert!(json);
             assert_eq!(addr.as_deref(), Some("10.0.0.7:7100"));
         }

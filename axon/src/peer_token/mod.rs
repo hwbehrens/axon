@@ -27,20 +27,47 @@ pub fn encode(pubkey_base64: &str, addr: &str) -> Result<String> {
     Ok(format!("{SCHEME_PREFIX}{key_url}@{}", addr.trim()))
 }
 
+/// Encode a hybrid post-quantum peer token (`axon://pq1.<52b32>@<host>:<port>`).
+///
+/// The 256-bit `pq1` Agent ID commits to the full 1,984-byte composite
+/// Ed25519 + ML-DSA-65 public key, keeping tokens compact (~80 bytes) while
+/// providing 128-bit quantum preimage resistance.
+pub fn encode_pq(pq_agent_id: &str, addr: &str) -> Result<String> {
+    let parsed = AgentId::parse(pq_agent_id)?;
+    if !parsed.is_pqc() {
+        anyhow::bail!("expected a pq1 Agent ID, got {parsed}");
+    }
+    parse_addr(addr)?;
+    Ok(format!("{SCHEME_PREFIX}{parsed}@{}", addr.trim()))
+}
+
 pub fn decode(token: &str) -> Result<DecodedPeerToken> {
     let rest = token
         .strip_prefix(SCHEME_PREFIX)
         .ok_or_else(|| anyhow!("peer token must start with '{SCHEME_PREFIX}'"))?;
-    let (pubkey_url, addr_raw) = rest
+    let (identity_part, addr_raw) = rest
         .split_once('@')
         .ok_or_else(|| anyhow!("peer token must contain '@' between pubkey and addr"))?;
-    if pubkey_url.is_empty() {
+    if identity_part.is_empty() {
         anyhow::bail!("peer token pubkey segment is empty");
     }
     let locator = parse_addr(addr_raw)?;
 
+    if identity_part
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pq1."))
+    {
+        let agent_id = AgentId::parse(identity_part)?;
+        return Ok(DecodedPeerToken {
+            pubkey: String::new(),
+            addr: addr_raw.trim().to_string(),
+            locator,
+            agent_id,
+        });
+    }
+
     let key_bytes = URL_SAFE_NO_PAD
-        .decode(pubkey_url)
+        .decode(identity_part)
         .context("peer token pubkey is not valid base64url")?;
     let (pubkey, agent_id) = decode_pubkey_bytes(&key_bytes)?;
 

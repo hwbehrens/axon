@@ -13,6 +13,29 @@ fn roundtrip_encodes_and_decodes() {
 }
 
 #[test]
+fn roundtrip_encodes_and_decodes_pq1_token() {
+    let pq_id = AgentId::from_hybrid_pubkey_bytes(&[7u8; 32], &[9u8; 1952]).expect("pq1 id");
+    let token = encode_pq(pq_id.as_str(), "peer.tailnet:7100").expect("encode_pq");
+    assert_eq!(token, format!("axon://{pq_id}@peer.tailnet:7100"));
+    assert!(token.len() < 100);
+
+    let decoded = decode(&token).expect("decode pq1");
+    assert_eq!(decoded.agent_id, pq_id);
+    assert!(decoded.pubkey.is_empty());
+    assert_eq!(decoded.addr, "peer.tailnet:7100");
+
+    // Case-insensitive pq1 prefix and body normalize to lowercase canonical ID.
+    let upper = format!(
+        "axon://{}@127.0.0.1:7100",
+        pq_id.as_str().to_ascii_uppercase()
+    );
+    assert_eq!(decode(&upper).expect("decode upper").agent_id, pq_id);
+
+    // Reject ed25519 ID passed to encode_pq.
+    assert!(encode_pq("ed25519.0123456789abcdef0123456789abcdef", "127.0.0.1:7100").is_err());
+}
+
+#[test]
 fn decode_rejects_bad_scheme() {
     let err = decode("http://abc@127.0.0.1:7100").expect_err("bad scheme should fail");
     assert!(err.to_string().contains("must start"));

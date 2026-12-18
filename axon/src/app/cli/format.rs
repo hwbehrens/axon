@@ -106,29 +106,44 @@ pub fn render_status_human(reply: &StatusReply) -> String {
 
 pub fn render_whoami_human(reply: &WhoamiReply) -> String {
     let name = reply.name.as_deref().unwrap_or("(unset)");
-    format!(
+    let mut out = format!(
         "Agent ID: {}\nPublic Key: {}\nName: {}\nVersion: {}\nUptime: {}s",
         reply.agent_id, reply.public_key, name, reply.version, reply.uptime_secs
-    )
+    );
+    if let Some(pq_id) = &reply.pq_agent_id {
+        out.push_str(&format!("\nPQ Agent ID: {pq_id}"));
+    }
+    if let Some(policy) = &reply.crypto_policy {
+        out.push_str(&format!("\nCrypto Policy: {policy}"));
+    }
+    out
 }
 
 pub fn render_identity_human(uri: &str) -> String {
     format!("Your enrollment token (share with peers):\n{uri}")
 }
 
-pub fn render_identity_json(
-    agent_id: &str,
-    public_key: &str,
-    addr: &str,
-    port: u16,
-    uri: &str,
-) -> Result<String> {
+pub struct IdentityJsonFields<'a> {
+    pub agent_id: &'a str,
+    pub pq_agent_id: &'a str,
+    pub public_key: &'a str,
+    pub addr: &'a str,
+    pub port: u16,
+    pub uri: &'a str,
+    pub pq_uri: &'a str,
+    pub legacy_uri: &'a str,
+}
+
+pub fn render_identity_json(fields: IdentityJsonFields<'_>) -> Result<String> {
     serde_json::to_string_pretty(&json!({
-        "agent_id": agent_id,
-        "public_key": public_key,
-        "addr": addr,
-        "port": port,
-        "uri": uri,
+        "agent_id": fields.agent_id,
+        "pq_agent_id": fields.pq_agent_id,
+        "public_key": fields.public_key,
+        "addr": fields.addr,
+        "port": fields.port,
+        "uri": fields.uri,
+        "pq_uri": fields.pq_uri,
+        "legacy_uri": fields.legacy_uri,
     }))
     .context("failed to encode identity output")
 }

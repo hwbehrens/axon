@@ -45,6 +45,10 @@ pub struct WhoamiReply {
     pub agent_id: String,
     pub public_key: String,
     #[serde(default)]
+    pub pq_agent_id: Option<String>,
+    #[serde(default)]
+    pub crypto_policy: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
     pub version: String,
     pub uptime_secs: u64,

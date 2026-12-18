@@ -102,16 +102,19 @@ pub(super) async fn acquire_dial_lock<'a>(
     }
 }
 
-/// Execute an outbound QUIC handshake within `deadline` and verify the
-/// authenticated peer certificate matches `peer.agent_id`.
+/// Execute an outbound QUIC handshake within `deadline` using the appropriate
+/// client configuration (`axon/2` hybrid for `pq1.*` peers, `axon/1` legacy
+/// for `ed25519.*` peers when policy permits) and verify the authenticated
+/// peer certificate matches `peer.agent_id`.
 pub(super) async fn handshake_outbound(
     endpoint: &quinn::Endpoint,
+    client_config: quinn::ClientConfig,
     peer: &DialPeer,
     deadline: Instant,
     dial_cancel: &CancellationToken,
 ) -> Result<quinn::Connection, SendError> {
     let connecting = endpoint
-        .connect(peer.addr, peer.agent_id.as_str())
+        .connect_with(client_config, peer.addr, peer.agent_id.as_str())
         .with_context(|| format!("failed to begin QUIC connect to {}", peer.addr))
         .map_err(SendError::pre_send)?;
     let budget = remaining_budget(deadline, "QUIC handshake").map_err(|err| {
