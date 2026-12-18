@@ -39,7 +39,7 @@ use crate::manifest::ManifestCache;
 use crate::message::AgentId;
 use crate::peer_directory::{PeerDirectory, PeerStore};
 use crate::request_broker::RequestBroker;
-use crate::transport::{ConnectionManager, InboundReceiver};
+use crate::transport::{ConnectionManager, InboundReceiver, TransportConfig};
 
 const MAX_CONNECTIONS: usize = 128;
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -226,18 +226,15 @@ async fn bind_transport(
     let bind_addr = format!("0.0.0.0:{port}")
         .parse()
         .context("invalid QUIC bind address")?;
-    match ConnectionManager::bind_cancellable(
-        bind_addr,
-        identity,
-        cancel.clone(),
-        MAX_CONNECTIONS,
-        KEEPALIVE,
-        IDLE_TIMEOUT,
-        Some(response_handler),
-        INBOUND_READ_TIMEOUT,
-        directory.clone(),
-    )
-    .await
+    let config = TransportConfig {
+        cancel: cancel.clone(),
+        max_connections: MAX_CONNECTIONS,
+        keepalive: KEEPALIVE,
+        idle_timeout: IDLE_TIMEOUT,
+        response_handler: Some(response_handler),
+        inbound_read_timeout: INBOUND_READ_TIMEOUT,
+    };
+    match ConnectionManager::bind_cancellable(bind_addr, identity, directory.clone(), config).await
     {
         Ok(transport) => Ok(transport),
         Err(error) => {

@@ -77,26 +77,54 @@ pub(crate) fn build_endpoint(
         .context("failed to build QUIC server config from rustls")?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server_config));
 
-    let transport_config = Arc::new({
-        let mut config = quinn::TransportConfig::default();
-        config.keep_alive_interval(Some(keepalive));
-        config.max_concurrent_bidi_streams(8u32.into());
-        config.max_concurrent_uni_streams(16u32.into());
-        if let Ok(idle) = quinn::IdleTimeout::try_from(idle_timeout) {
-            config.max_idle_timeout(Some(idle));
-        }
-        config
-    });
+    let transport_config = build_transport_config(keepalive, idle_timeout);
     server_config.transport = transport_config.clone();
 
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
+    let client_config = build_client_config(
+        cert_chain,
+        cert,
+        expected_pubkeys,
+        pair_request_tx.clone(),
+        pair_request_seen,
+        transport_config,
+    )?;
+    endpoint.set_default_client_config(client_config);
+
+    let (inbound_tx, _) = broadcast::channel(512);
+    Ok((endpoint, inbound_tx, pair_request_tx))
+}
+
+fn build_transport_config(
+    keepalive: Duration,
+    idle_timeout: Duration,
+) -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    config.keep_alive_interval(Some(keepalive));
+    config.max_concurrent_bidi_streams(8u32.into());
+    config.max_concurrent_uni_streams(16u32.into());
+    if let Ok(idle) = quinn::IdleTimeout::try_from(idle_timeout) {
+        config.max_idle_timeout(Some(idle));
+    }
+    Arc::new(config)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_client_config(
+    cert_chain: Vec<CertificateDer<'static>>,
+    cert: &QuicCertificate,
+    expected_pubkeys: PinningSnapshotHandle,
+    pair_request_tx: broadcast::Sender<PairRequest>,
+    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
+    transport_config: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ClientConfig> {
     let mut rustls_client = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
             expected_pubkeys,
-            pair_request_tx: pair_request_tx.clone(),
+            pair_request_tx,
             pair_request_seen,
         }))
         .with_client_auth_cert(
@@ -111,10 +139,7 @@ pub(crate) fn build_endpoint(
         .context("failed to build QUIC client config from rustls")?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
     client_config.transport_config(transport_config);
-    endpoint.set_default_client_config(client_config);
-
-    let (inbound_tx, _) = broadcast::channel(512);
-    Ok((endpoint, inbound_tx, pair_request_tx))
+    Ok(client_config)
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +230,24 @@ fn maybe_emit_pair_request(
     }
 }
 
+fn verify_ed25519_tls13_signature(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &rustls::DigitallySignedStruct,
+) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    if dss.scheme != rustls::SignatureScheme::ED25519 {
+        return Err(rustls::Error::General(
+            "only Ed25519 TLS 1.3 signatures are accepted".to_string(),
+        ));
+    }
+    rustls::crypto::verify_tls13_signature(
+        message,
+        cert,
+        dss,
+        &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+    )
+}
+
 impl ServerCertVerifier for PeerCertVerifier {
     fn verify_server_cert(
         &self,
@@ -279,17 +322,7 @@ impl ServerCertVerifier for PeerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if dss.scheme != rustls::SignatureScheme::ED25519 {
-            return Err(rustls::Error::General(
-                "only Ed25519 TLS 1.3 signatures are accepted".to_string(),
-            ));
-        }
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_ed25519_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -363,17 +396,7 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if dss.scheme != rustls::SignatureScheme::ED25519 {
-            return Err(rustls::Error::General(
-                "only Ed25519 TLS 1.3 signatures are accepted".to_string(),
-            ));
-        }
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_ed25519_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {

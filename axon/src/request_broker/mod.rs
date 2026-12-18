@@ -210,6 +210,70 @@ impl BrokerState {
             }
         }
     }
+    fn resolve_reply_key(
+        &self,
+        client_id: u64,
+        request_id: Uuid,
+        peer: Option<AgentId>,
+    ) -> Result<RequestKey, BrokerError> {
+        if let Some(peer_id) = peer {
+            let key = RequestKey {
+                peer: peer_id,
+                id: request_id,
+            };
+            return if self
+                .pending
+                .get(&key)
+                .is_some_and(|pending| pending.owner == client_id)
+            {
+                Ok(key)
+            } else {
+                Err(BrokerError::RequestNotFound)
+            };
+        }
+        let mut candidates: Vec<RequestKey> = self
+            .pending
+            .iter()
+            .filter(|(key, pending)| key.id == request_id && pending.owner == client_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        match candidates.len() {
+            0 => Err(BrokerError::RequestNotFound),
+            1 => Ok(candidates.pop().expect("exactly one candidate")),
+            _ => Err(BrokerError::AmbiguousRequest),
+        }
+    }
+
+    fn sweep_expired(&mut self, local_agent_id: &AgentId, pending_ttl: Duration) {
+        self.complete_matching(
+            |pending| pending.inserted_at.elapsed() > pending_ttl,
+            |pending_req| {
+                build_error_response(
+                    local_agent_id,
+                    pending_req,
+                    "timeout",
+                    "request timed out waiting for a response",
+                    true,
+                )
+            },
+        );
+    }
+
+    fn complete_disconnected_pending(
+        &mut self,
+        local_agent_id: &AgentId,
+        predicate: impl Fn(&PendingRequest) -> bool,
+    ) {
+        self.complete_matching(predicate, |pending_req| {
+            build_error_response(
+                local_agent_id,
+                pending_req,
+                "unhandled",
+                "application handler disconnected before replying",
+                true,
+            )
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -260,14 +324,10 @@ impl RequestBroker {
                 false,
             ));
         };
-        // `describe` is answered directly from the registered manifest without
-        // waking the handler or entering the tombstone cache (side-effect free).
         if request.kind == MessageKind::Describe {
             let manifest = state.manifest.clone();
             return BeginRequest::Respond(self.describe_response(manifest.as_deref(), &request));
         }
-        // Replay cached terminal outcomes before handler lookup so retries
-        // after handler disconnect or orphan sweep never trigger re-delivery.
         if let Some(replay) = state.completed.replay(&key) {
             return BeginRequest::Respond(replay);
         }
@@ -282,23 +342,20 @@ impl RequestBroker {
                 false,
             ));
         };
-        // Lazily sweep orphaned entries left behind by cancelled QUIC tasks.
-        state.complete_matching(
-            |pending| pending.inserted_at.elapsed() > pending_ttl,
-            |pending_req| {
-                self.error_response(
-                    pending_req,
-                    "timeout",
-                    "request timed out waiting for a response",
-                    true,
-                )
-            },
-        );
-        // Recheck tombstones in case the sweep above just expired an earlier
-        // attempt of THIS key.
+        state.sweep_expired(&self.local_agent_id, pending_ttl);
         if let Some(replay) = state.completed.replay(&key) {
             return BeginRequest::Respond(replay);
         }
+        self.admit_pending(&mut state, client_id, key, request)
+    }
+
+    fn admit_pending(
+        &self,
+        state: &mut BrokerState,
+        client_id: u64,
+        key: RequestKey,
+        request: Arc<Envelope>,
+    ) -> BeginRequest {
         if state.pending.contains_key(&key) {
             return BeginRequest::Respond(self.error_response(
                 &request,
@@ -389,36 +446,7 @@ impl RequestBroker {
         if !kind.is_response() || !payload.is_object() {
             return Err(BrokerError::InvalidPayload);
         }
-        let key = match peer {
-            Some(peer_id) => {
-                let key = RequestKey {
-                    peer: peer_id,
-                    id: request_id,
-                };
-                if state
-                    .pending
-                    .get(&key)
-                    .is_some_and(|pending| pending.owner == client_id)
-                {
-                    key
-                } else {
-                    return Err(BrokerError::RequestNotFound);
-                }
-            }
-            None => {
-                let mut candidates: Vec<RequestKey> = state
-                    .pending
-                    .iter()
-                    .filter(|(key, pending)| key.id == request_id && pending.owner == client_id)
-                    .map(|(key, _)| key.clone())
-                    .collect();
-                match candidates.len() {
-                    0 => return Err(BrokerError::RequestNotFound),
-                    1 => candidates.pop().expect("exactly one candidate"),
-                    _ => return Err(BrokerError::AmbiguousRequest),
-                }
-            }
-        };
+        let key = state.resolve_reply_key(client_id, request_id, peer)?;
         let pending = state
             .pending
             .get(&key)
@@ -463,17 +491,9 @@ impl RequestBroker {
         }
         state.handler = None;
         state.manifest = None;
-        state.complete_matching(
-            |pending| pending.owner == client_id,
-            |pending_req| {
-                self.error_response(
-                    pending_req,
-                    "unhandled",
-                    "application handler disconnected before replying",
-                    true,
-                )
-            },
-        );
+        state.complete_disconnected_pending(&self.local_agent_id, |pending| {
+            pending.owner == client_id
+        });
     }
 
     /// Drop the handler lease and pending requests for clients that are no
@@ -486,17 +506,9 @@ impl RequestBroker {
             state.handler = None;
             state.manifest = None;
         }
-        state.complete_matching(
-            |pending| !live_clients.contains(&pending.owner),
-            |pending_req| {
-                self.error_response(
-                    pending_req,
-                    "unhandled",
-                    "application handler disconnected before replying",
-                    true,
-                )
-            },
-        );
+        state.complete_disconnected_pending(&self.local_agent_id, |pending| {
+            !live_clients.contains(&pending.owner)
+        });
     }
 
     pub async fn pending_count(&self) -> usize {
@@ -539,18 +551,28 @@ impl RequestBroker {
         message: impl Into<String>,
         retryable: bool,
     ) -> Envelope {
-        let message = message.into();
-        Envelope::response_to(
-            request,
-            self.local_agent_id.clone(),
-            MessageKind::Error,
-            json!({
-                "code": code,
-                "message": message,
-                "retryable": retryable,
-            }),
-        )
+        build_error_response(&self.local_agent_id, request, code, message, retryable)
     }
+}
+
+fn build_error_response(
+    local_agent_id: &AgentId,
+    request: &Envelope,
+    code: &'static str,
+    message: impl Into<String>,
+    retryable: bool,
+) -> Envelope {
+    let message = message.into();
+    Envelope::response_to(
+        request,
+        local_agent_id.clone(),
+        MessageKind::Error,
+        json!({
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        }),
+    )
 }
 
 /// Return the serialized `Envelope` byte length when `response` fits the
