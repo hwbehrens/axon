@@ -15,6 +15,8 @@ use crate::message::AgentId;
 use state::{CandidatePeer, DirectoryState, EnrolledPeer, LiveObservation};
 
 pub use pins::{PinningSnapshot, PinningSnapshotHandle};
+#[cfg(test)]
+pub(crate) use store::SavePause;
 pub use store::{MAX_PEER_STORE_BYTES, PeerStore, StoredPeer};
 pub use types::{
     DialTarget, DirectoryError, ObservationId, ObservationSource, ObserveOutcome, PeerIdentity,

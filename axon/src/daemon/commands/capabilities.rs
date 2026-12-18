@@ -26,7 +26,7 @@ pub(crate) const WHO_CAN_PULL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cached manifests older than this are re-pulled on the next `who_can`.
 pub(crate) const WHO_CAN_CACHE_TTL: Duration = Duration::from_secs(60);
 
-pub(super) async fn handle(
+pub(in crate::daemon) async fn handle(
     ctx: &DaemonContext,
     query: Option<String>,
     req_id: Option<String>,
@@ -226,5 +226,5 @@ fn match_services(query: Option<&str>, manifest: &Manifest) -> Vec<ServiceSummar
 }
 
 #[cfg(test)]
-#[path = "who_can_tests.rs"]
+#[path = "capabilities_tests.rs"]
 mod tests;

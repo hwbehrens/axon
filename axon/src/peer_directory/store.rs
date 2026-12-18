@@ -8,8 +8,57 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
 
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use tokio::sync::Notify;
+
 use super::{MAX_ENROLLED_PEERS, MAX_LOCATORS_PER_PEER, PeerIdentity, PeerLocator};
 use crate::message::AgentId;
+
+/// Test-only per-store determinism gate that pauses [`PeerStore::save`]
+/// before disk I/O begins, letting daemon scheduling tests verify control-
+/// plane progress, same-client ordering, and shutdown drain under slow disk
+/// persistence without interfering with parallel tests.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct SavePause {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+impl SavePause {
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.armed.store(false, Ordering::Release);
+        self.release.notify_waiters();
+    }
+
+    async fn maybe_pause(&self) {
+        if !self.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let released = self.release.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        self.entered.notify_one();
+        if !self.armed.load(Ordering::Acquire) {
+            return;
+        }
+        released.await;
+    }
+}
 
 const PEER_STORE_VERSION: u32 = 1;
 
@@ -22,6 +71,8 @@ pub const MAX_PEER_STORE_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct PeerStore {
     path: PathBuf,
+    #[cfg(test)]
+    save_pause: Option<Arc<SavePause>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +94,19 @@ struct PeerStoreDocument {
 
 impl PeerStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            #[cfg(test)]
+            save_pause: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_save_pause(path: PathBuf, pause: Arc<SavePause>) -> Self {
+        Self {
+            path,
+            save_pause: Some(pause),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -93,6 +156,10 @@ impl PeerStore {
     /// sync failed, so the rename may not survive a crash. `Err` always
     /// means the store file is unchanged.
     pub(crate) async fn save(&self, peers: Vec<StoredPeer>) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(pause) = &self.save_pause {
+            pause.maybe_pause().await;
+        }
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || save_sync(&path, peers))
             .await
