@@ -5,7 +5,8 @@ use crate::message::AgentId;
 use crate::transport::ConnectionId;
 
 fn agent(value: char) -> AgentId {
-    AgentId::parse(&format!("ed25519.{}", value.to_string().repeat(32))).expect("valid Agent ID")
+    AgentId::from_mldsa65_pubkey(&[value as u8; crate::message::MLDSA65_PUBKEY_LEN])
+        .expect("valid Agent ID")
 }
 
 fn conn(raw: u64) -> ConnectionId {
@@ -96,7 +97,9 @@ fn insert_evicts_oldest_at_capacity() {
     let first = agent('c');
     cache.insert(first.clone(), conn(1), manifest_named("first"));
     for i in 0..MAX_MANIFEST_CACHE_ENTRIES {
-        let id = AgentId::parse(&format!("ed25519.{:032x}", i)).expect("valid Agent ID");
+        let mut key = [0u8; crate::message::MLDSA65_PUBKEY_LEN];
+        key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let id = AgentId::from_mldsa65_pubkey(&key).expect("valid Agent ID");
         cache.insert(id, conn((i + 2) as u64), manifest_named("filler"));
     }
     assert_eq!(cache.len(), MAX_MANIFEST_CACHE_ENTRIES);

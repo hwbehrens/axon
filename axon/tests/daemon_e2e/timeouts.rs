@@ -87,7 +87,7 @@ async fn dial_phase_timeout_is_reported_as_timeout_not_unreachable() {
     let peer_paths = AxonPaths::from_root(PathBuf::from(peer_root.path()));
     let peer_identity = Identity::load_or_generate(&peer_paths).expect("identity");
     let peer = peer_identity.agent_id().to_string();
-    let token = peer_token::encode(peer_identity.public_key_base64(), &sink_addr).expect("token");
+    let token = peer_token::encode(peer_identity.agent_id(), &sink_addr).expect("token");
     let reply = ipc_command(
         &daemon.paths.socket,
         json!({"cmd": "add_peer", "token": token}),

@@ -84,8 +84,7 @@ List bounded read-only views of discovered candidates and enrolled peers.
   "ok": true,
   "peers": [
     {
-      "agent_id": "ed25519.a1b2...",
-      "public_key": "<base64>",
+      "agent_id": "pq1.<52 base32>",
       "trust": "candidate|enrolled",
       "locators": ["host-or-ip:7100"],
       "status": "discovered|disconnected|connecting|connected|backoff",
@@ -114,10 +113,8 @@ truncated listing is not an error; clients MUST NOT treat it as complete.
 ```
 
 ```json
-{"ok":true,"uptime_secs":3600,"peers_connected":1,"messages_sent":42,"messages_received":38,"crypto_policy":"hybrid"}
+{"ok":true,"uptime_secs":3600,"peers_connected":1,"messages_sent":42,"messages_received":38}
 ```
-
-`crypto_policy` is `"hybrid"` or `"pqc_only"` (omitted by older v1 daemons).
 
 ### 4.4 `whoami`
 
@@ -126,10 +123,10 @@ truncated listing is not an error; clients MUST NOT treat it as complete.
 ```
 
 ```json
-{"ok":true,"agent_id":"ed25519.a1b2...","public_key":"<base64>","pq_agent_id":"pq1.<52 base32>","crypto_policy":"hybrid","name":"agent-name","version":"0.8.0","uptime_secs":3600}
+{"ok":true,"agent_id":"pq1.<52 base32>","public_key":"<base64 ML-DSA-65>","name":"agent-name","version":"0.8.0","uptime_secs":3600}
 ```
 
-`name`, `pq_agent_id`, and `crypto_policy` are omitted when unavailable.
+`name` is omitted when unset.
 
 ### 4.5 `add_peer`
 
@@ -143,28 +140,26 @@ Intentionally enroll either a currently observed candidate or an out-of-band pee
 {"cmd":"add_peer","token":"axon://pq1.<52 base32>@<host-or-ip>:7100"}
 ```
 
-Legacy classical tokens (`axon://<pubkey-base64url>@<host-or-ip>:7100`) and `ed25519.*` candidate IDs remain accepted under `crypto_policy: hybrid` and are rejected with `invalid_command` under `crypto_policy: pqc_only`.
-
-The daemon validates Agent ID/public-key binding and locator syntax, atomically persists the complete next peer-store snapshot, commits the PeerDirectory transition, and only then reports success:
+The daemon validates the canonical `pq1` Agent ID and locator syntax, atomically persists the complete next peer-store snapshot, commits the PeerDirectory transition, and only then reports success:
 
 ```json
-{"ok":true,"agent_id":"ed25519.a1b2..."}
+{"ok":true,"agent_id":"pq1.<52 base32>"}
 ```
 
-Re-enrolling the same Agent ID and public key is idempotent. A conflicting key is rejected and never replaces the existing pin.
+Re-enrolling the same Agent ID is idempotent.
 
 ### 4.6 `remove_peer`
 
 Revoke an enrolled peer.
 
 ```json
-{"cmd":"remove_peer","agent_id":"ed25519.a1b2..."}
+{"cmd":"remove_peer","agent_id":"pq1.<52 base32>"}
 ```
 
 The daemon atomically persists the complete next peer-store snapshot, removes the pin and dial targets, cancels connection attempts, closes the active connection, and reports:
 
 ```json
-{"ok":true,"agent_id":"ed25519.a1b2..."}
+{"ok":true,"agent_id":"pq1.<52 base32>"}
 ```
 
 Removing a candidate observation is not supported; it expires with discovery.
@@ -218,7 +213,7 @@ Query which connected enrolled peers expose a matching service. The daemon consu
   "ok": true,
   "matches": [
     {
-      "agent_id": "ed25519.a1b2...",
+      "agent_id": "pq1.<52 base32>",
       "services": [
         {"id": "cargo_test", "description": "Run cargo test on a workspace."}
       ]
@@ -262,7 +257,6 @@ blocks `who_can`, and parked `who_can` work is bounded.
 | `message_too_large` | An outbound `send` envelope exceeds the 65,536-byte wire limit, or an IPC reply/event would exceed the 65,536-byte line limit. The payload was refused, never truncated. The variable-length `peers` and `who_can` replies are bounded by construction instead and marked `truncated` (§4.2, §4.9). |
 | `peer_not_found` | Target is not an enrolled peer. |
 | `peer_not_observed` | Candidate enrollment names no current observation. |
-| `peer_conflict` | Agent ID/public-key binding conflicts with enrolled state. |
 | `self_send` | Target is the local Agent ID. |
 | `peer_unreachable` | Peer is enrolled but no connection could be established. |
 | `timeout` | Send timed out before completion: the whole-exchange budget for dial, stream open, frame write, or response wait was exhausted. Applies to every `send` kind, including fire-and-forget `message`. |
@@ -313,7 +307,7 @@ exactly-once application execution.
 Broadcast when a new validated but untrusted candidate becomes observable:
 
 ```json
-{"event":"peer_candidate","agent_id":"<agent_id>","public_key":"<base64>","locators":["host-or-ip:7100"],"source":"mdns|handshake"}
+{"event":"peer_candidate","agent_id":"<agent_id>","locators":["host-or-ip:7100"],"source":"mdns|handshake"}
 ```
 
 Candidate events are hints. Only `add_peer` establishes trust.

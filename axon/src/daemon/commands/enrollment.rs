@@ -15,10 +15,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::config::CryptoPolicy;
 use crate::ipc::{DaemonReply, IpcErrorCode};
 use crate::message::AgentId;
-use crate::peer_directory::PeerIdentity;
 use crate::peer_token;
 
 use super::{CommandFailure, DaemonContext, directory_failure, error_reply};
@@ -149,51 +147,30 @@ async fn add_peer(
 ) -> std::result::Result<AgentId, CommandFailure> {
     match (agent_id, token) {
         (Some(agent_id), None) => {
-            if ctx.is_local_agent(&agent_id) {
+            if agent_id == ctx.local_agent_id {
                 return Err(CommandFailure::new(
                     IpcErrorCode::SelfSend,
                     IpcErrorCode::SelfSend.message(),
                 ));
             }
-            if !agent_id.is_pqc() && ctx.transport.crypto_policy() == CryptoPolicy::PqcOnly {
-                return Err(CommandFailure::new(
-                    IpcErrorCode::InvalidCommand,
-                    "classical ed25519 peers cannot be enrolled under crypto_policy=pqc_only; use a pq1 identity or token",
-                ));
-            }
             ctx.directory
                 .enroll_candidate(&agent_id)
                 .await
-                .map(|identity| identity.agent_id().clone())
                 .map_err(directory_failure)
         }
         (None, Some(token)) => {
             let decoded = peer_token::decode(&token).map_err(|err| {
                 CommandFailure::new(IpcErrorCode::InvalidCommand, err.to_string())
             })?;
-            if !decoded.agent_id.is_pqc() && ctx.transport.crypto_policy() == CryptoPolicy::PqcOnly
-            {
-                return Err(CommandFailure::new(
-                    IpcErrorCode::InvalidCommand,
-                    "classical ed25519 peer tokens cannot be enrolled under crypto_policy=pqc_only; use a pq1 token",
-                ));
-            }
-            let identity = if decoded.agent_id.is_pqc() {
-                PeerIdentity::from_pq_fingerprint(decoded.agent_id)
-            } else {
-                PeerIdentity::from_public_key(&decoded.pubkey)
-            }
-            .map_err(|err| CommandFailure::new(IpcErrorCode::InvalidCommand, err.to_string()))?;
-            if ctx.is_local_agent(identity.agent_id()) {
+            if decoded.agent_id == ctx.local_agent_id {
                 return Err(CommandFailure::new(
                     IpcErrorCode::SelfSend,
                     IpcErrorCode::SelfSend.message(),
                 ));
             }
             ctx.directory
-                .enroll(identity, vec![decoded.locator])
+                .enroll(decoded.agent_id, vec![decoded.locator])
                 .await
-                .map(|identity| identity.agent_id().clone())
                 .map_err(directory_failure)
         }
         _ => Err(CommandFailure::new(

@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::thread::JoinHandle;
 
+use axon::message::{AgentId, MLDSA65_PUBKEY_LEN};
 use axon::peer_token;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -148,11 +148,10 @@ fn connect_delegates_enrollment_to_daemon_without_mutating_config() {
     let root = tempdir().expect("tempdir");
     let root_str = root.path().to_str().expect("utf8 path");
 
-    let pubkey = STANDARD.encode([9u8; 32]);
-    let token = peer_token::encode(&pubkey, "127.0.0.1:7710").expect("token");
-    let expected_agent = peer_token::derive_agent_id_from_pubkey_base64(&pubkey)
+    let expected_agent = AgentId::from_mldsa65_pubkey(&[9u8; MLDSA65_PUBKEY_LEN])
         .expect("derive")
         .to_string();
+    let token = peer_token::encode(&expected_agent, "127.0.0.1:7710").expect("token");
 
     let Some(server) =
         require_socket_server(root.path(), json!({"ok": true, "agent_id": expected_agent}))
@@ -181,8 +180,8 @@ fn connect_returns_daemon_error_without_partial_local_write() {
     let root = tempdir().expect("tempdir");
     let root_str = root.path().to_str().expect("utf8 path");
 
-    let pubkey = STANDARD.encode([11u8; 32]);
-    let token = peer_token::encode(&pubkey, "127.0.0.1:7720").expect("token");
+    let agent = AgentId::from_mldsa65_pubkey(&[11u8; MLDSA65_PUBKEY_LEN]).expect("derive");
+    let token = peer_token::encode(agent.as_str(), "127.0.0.1:7720").expect("token");
 
     let Some(server) = require_socket_server(
         root.path(),

@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-
-use super::tests::{directory, identity, observation};
+use super::tests::{directory, identity, identity_u16, observation};
 use super::*;
 
 #[tokio::test]
@@ -24,7 +22,7 @@ async fn enrolled_views_expose_configured_locators_and_display_names() {
         .list()
         .await
         .into_iter()
-        .find(|view| view.identity.agent_id() == remote.agent_id())
+        .find(|view| view.agent_id == remote)
         .expect("enrolled peer appears in views");
 
     assert_eq!(view.trust, PeerTrust::Enrolled);
@@ -57,7 +55,7 @@ async fn display_name_reflects_the_most_recent_observation() {
         .list()
         .await
         .into_iter()
-        .find(|view| view.identity.agent_id() == remote.agent_id())
+        .find(|view| view.agent_id == remote)
         .expect("candidate appears in views");
 
     assert_eq!(
@@ -90,10 +88,7 @@ async fn host_locator_resolution_prefers_ipv4_and_dedupes() {
 async fn enroll_rejects_the_peer_beyond_max_enrolled_peers() {
     let (_root, directory) = directory().await;
     for index in 0..MAX_ENROLLED_PEERS {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[..2].copy_from_slice(&(index as u16).to_be_bytes());
-        let peer =
-            PeerIdentity::from_public_key(&STANDARD.encode(key_bytes)).expect("valid test key");
+        let peer = identity_u16(index as u16);
         directory
             .enroll(peer, Vec::new())
             .await
@@ -105,8 +100,7 @@ async fn enroll_rejects_the_peer_beyond_max_enrolled_peers() {
     );
 
     // Exactly at the bound the next identity is rejected.
-    let overflow =
-        PeerIdentity::from_public_key(&STANDARD.encode([255u8; 32])).expect("valid test key");
+    let overflow = identity_u16(u16::MAX);
     assert!(
         directory.enroll(overflow, Vec::new()).await.is_err(),
         "enrollment beyond MAX_ENROLLED_PEERS must be rejected"
@@ -122,14 +116,11 @@ async fn enroll_rejects_locators_beyond_max_per_peer() {
         .collect();
 
     assert!(
-        directory.enroll(remote, locators).await.is_err(),
+        directory.enroll(remote.clone(), locators).await.is_err(),
         "enrollment beyond MAX_LOCATORS_PER_PEER must be rejected"
     );
     assert!(
-        directory
-            .get_enrolled(identity(20).agent_id())
-            .await
-            .is_none(),
+        directory.get_enrolled(&remote).await.is_none(),
         "a rejected enrollment must not partially enroll the peer"
     );
 }
@@ -168,7 +159,7 @@ async fn expire_observations_removes_only_stale_claims() {
     let removed = directory
         .expire_observations(std::time::Instant::now(), OBSERVATION_STALE_TIMEOUT)
         .await;
-    assert_eq!(removed, vec![stale.agent_id().clone()]);
+    assert_eq!(removed, vec![stale]);
     assert_eq!(
         directory
             .observe(observation(22, "mdns:stale", "127.0.0.1:7143"))
@@ -182,14 +173,10 @@ async fn expire_observations_removes_only_stale_claims() {
 async fn observe_rejects_new_candidates_beyond_max_candidate_peers() {
     let (_root, directory) = directory().await;
     for index in 0..MAX_CANDIDATE_PEERS {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[..2].copy_from_slice(&(index as u16).to_be_bytes());
-        let key = STANDARD.encode(key_bytes);
-        let agent_id = AgentId::from_pubkey_base64(&key).expect("valid test key");
+        let agent_id = identity_u16(index as u16);
         let candidate = PeerObservation::new(
             ObservationId::new(format!("mdns:fill:{index}")).expect("valid observation id"),
             agent_id,
-            &key,
             None,
             None,
             ObservationSource::Mdns,
@@ -211,10 +198,16 @@ async fn observe_rejects_new_candidates_beyond_max_candidate_peers() {
         ObserveOutcome::CapacityReached
     );
     // Refreshing an existing candidate still works at capacity.
+    let refresh = PeerObservation::new(
+        ObservationId::new("mdns:fill:0").expect("valid observation id"),
+        identity_u16(0),
+        Some("127.0.0.1:7152".parse().expect("addr")),
+        None,
+        ObservationSource::Mdns,
+    )
+    .expect("valid observation");
     assert_eq!(
-        directory
-            .observe(observation(0, "mdns:fill:0", "127.0.0.1:7152"))
-            .await,
+        directory.observe(refresh).await,
         ObserveOutcome::CandidateRefreshed
     );
 }
@@ -251,10 +244,7 @@ async fn observations_exactly_at_ttl_are_not_expired() {
 async fn reenrolling_an_existing_peer_at_capacity_updates_locators() {
     let (_root, directory) = directory().await;
     for index in 0..MAX_ENROLLED_PEERS {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[..2].copy_from_slice(&(index as u16).to_be_bytes());
-        let peer =
-            PeerIdentity::from_public_key(&STANDARD.encode(key_bytes)).expect("valid test key");
+        let peer = identity_u16(index as u16);
         directory
             .enroll(peer, Vec::new())
             .await
@@ -263,10 +253,7 @@ async fn reenrolling_an_existing_peer_at_capacity_updates_locators() {
 
     // Re-enrolling an already-trusted peer is an update, not a new trust
     // grant: it must succeed even though the enrolled set is at capacity.
-    let mut key_bytes = [0u8; 32];
-    key_bytes[..2].copy_from_slice(&0u16.to_be_bytes());
-    let existing =
-        PeerIdentity::from_public_key(&STANDARD.encode(key_bytes)).expect("valid test key");
+    let existing = identity_u16(0);
     let updated = directory
         .enroll(
             existing,
@@ -279,7 +266,7 @@ async fn reenrolling_an_existing_peer_at_capacity_updates_locators() {
         .list()
         .await
         .into_iter()
-        .find(|view| view.identity.agent_id() == updated.agent_id())
+        .find(|view| view.agent_id == updated)
         .expect("peer still enrolled");
     assert_eq!(view.configured_locators.len(), 1);
 }
@@ -316,9 +303,11 @@ async fn enroll_accepts_exactly_max_locators_then_rejects_more() {
 #[tokio::test]
 async fn refresh_at_observation_capacity_still_updates_liveness() {
     let (_root, directory) = directory().await;
-    let remote = identity(41);
-    let agent_id = remote.agent_id().clone();
-    directory.enroll(remote, Vec::new()).await.expect("enroll");
+    let agent_id = identity(41);
+    directory
+        .enroll(agent_id.clone(), Vec::new())
+        .await
+        .expect("enroll");
 
     for index in 0..MAX_OBSERVATIONS_PER_PEER {
         let outcome = directory
@@ -403,8 +392,8 @@ async fn candidate_refresh_at_observation_capacity_still_updates_liveness() {
     );
 
     let state = directory.state.read().await;
-    let candidate_id = identity(42).agent_id().clone();
-    assert!(state.candidate_identity(&candidate_id).is_some());
+    let candidate_id = identity(42);
+    assert!(state.is_observed_candidate(&candidate_id));
     assert_eq!(
         state.observation_count_for(&candidate_id),
         MAX_OBSERVATIONS_PER_PEER
@@ -444,9 +433,11 @@ fn locator_parse_rejects_port_zero_for_ip_literals_and_hostnames() {
 #[tokio::test]
 async fn expire_observations_does_not_report_enrolled_peers_as_expired_candidates() {
     let (_root, directory) = directory().await;
-    let enrolled = identity(88);
-    let enrolled_id = enrolled.agent_id().clone();
-    directory.enroll(enrolled, Vec::new()).await.unwrap();
+    let enrolled_id = identity(88);
+    directory
+        .enroll(enrolled_id.clone(), Vec::new())
+        .await
+        .unwrap();
 
     let mut obs = observation(88, "mdns:enrolled:old", "127.0.0.1:7888");
     let now = Instant::now();

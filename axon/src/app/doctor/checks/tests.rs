@@ -1,11 +1,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::tempdir;
 
 use axon::config::{AxonPaths, PersistedConfig, load_persisted_config};
-use axon::message::AgentId;
+use axon::message::{AgentId, MLDSA65_PUBKEY_LEN};
 
 use super::*;
 use crate::app::doctor::{DoctorArgs, DoctorReport};
@@ -267,13 +266,12 @@ async fn invalid_peer_store_fails_closed_with_guidance() {
 async fn enrolled_count_is_surfaced_for_valid_store() {
     let root = tempdir().expect("tempdir");
     let paths = AxonPaths::from_root(root.path().to_path_buf());
-    let key = STANDARD.encode([3u8; 32]);
-    let agent_id = AgentId::from_pubkey_base64(&key).expect("valid test key");
+    let agent_id =
+        AgentId::from_mldsa65_pubkey(&[3u8; MLDSA65_PUBKEY_LEN]).expect("valid test key");
     let document = serde_json::json!({
         "version": 1,
         "peers": [{
             "agent_id": agent_id.as_str(),
-            "pubkey": key,
             "locators": [],
         }],
     });

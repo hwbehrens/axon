@@ -57,8 +57,8 @@ fn response_kinds_classified() {
 fn deserialize_request_example() {
     let j = json!({
         "id": "550e8400-e29b-41d4-a716-446655440000",
-        "from": "ed25519.a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8",
-        "to": "ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3",
+        "from": "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "to": "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
         "kind": "request",
         "ref": null,
         "payload": {
@@ -75,8 +75,8 @@ fn deserialize_request_example() {
 fn deserialize_message_example() {
     let j = json!({
         "id": "550e8400-e29b-41d4-a716-446655440002",
-        "from": "ed25519.a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8",
-        "to": "ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3",
+        "from": "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "to": "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
         "kind": "message",
         "ref": null,
         "payload": {
@@ -93,8 +93,8 @@ fn deserialize_message_example() {
 fn deserialize_error_example() {
     let j = json!({
         "id": "550e8400-e29b-41d4-a716-446655440003",
-        "from": "ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3",
-        "to": "ed25519.a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8",
+        "from": "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
+        "to": "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "kind": "error",
         "ref": "550e8400-e29b-41d4-a716-446655440000",
         "payload": {

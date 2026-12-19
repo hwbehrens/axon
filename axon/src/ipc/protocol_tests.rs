@@ -2,8 +2,11 @@ use serde_json::json;
 
 use super::*;
 
+const SAMPLE_PEER_A: &str = "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SAMPLE_PEER_B: &str = "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba";
+
 fn sample_command(name: &str) -> IpcCommand {
-    let to = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
+    let to = AgentId::parse(SAMPLE_PEER_A).unwrap();
     match name {
         "send" => IpcCommand::Send {
             to,
@@ -62,7 +65,7 @@ fn every_command_reports_its_wire_name() {
 
 #[test]
 fn req_id_survives_the_wire_and_attaches_to_the_command() {
-    let to = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
+    let to = AgentId::parse(SAMPLE_PEER_A).unwrap();
     let wire = serde_json::to_string(&json!({
         "cmd": "send",
         "to": to.as_str(),
@@ -101,7 +104,6 @@ fn error_code_messages_are_distinct_and_nonempty() {
         IpcErrorCode::CommandTooLarge,
         IpcErrorCode::PeerNotFound,
         IpcErrorCode::PeerNotObserved,
-        IpcErrorCode::PeerConflict,
         IpcErrorCode::SelfSend,
         IpcErrorCode::PeerUnreachable,
         IpcErrorCode::Timeout,
@@ -129,8 +131,8 @@ fn error_code_messages_are_distinct_and_nonempty() {
 
 fn inbound_event_with_payload(payload: &serde_json::Value) -> DaemonReply {
     let envelope = Envelope::new(
-        AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-        AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap(),
+        AgentId::parse(SAMPLE_PEER_A).unwrap(),
+        AgentId::parse(SAMPLE_PEER_B).unwrap(),
         crate::message::MessageKind::Message,
         payload.clone(),
     );
@@ -256,10 +258,11 @@ fn serve_accepts_and_validates_a_manifest() {
 
 #[test]
 fn send_accepts_describe_kind() {
-    let to = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
-    let line = r#"{"cmd":"send","to":"ed25519.0123456789abcdef0123456789abcdef","kind":"describe","payload":{}}"#;
+    let to = AgentId::parse(SAMPLE_PEER_A).unwrap();
+    let line =
+        format!(r#"{{"cmd":"send","to":"{SAMPLE_PEER_A}","kind":"describe","payload":{{}}}}"#);
     let IpcCommand::Send { kind, .. } =
-        serde_json::from_str::<IpcCommand>(line).expect("describe send")
+        serde_json::from_str::<IpcCommand>(&line).expect("describe send")
     else {
         panic!("expected Send");
     };
@@ -274,8 +277,7 @@ fn send_accepts_describe_kind() {
 #[test]
 fn peers_summary_omits_absent_services() {
     let summary = PeerSummary {
-        agent_id: "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-        public_key: "AAAA".to_string(),
+        agent_id: SAMPLE_PEER_A.to_string(),
         trust: "enrolled",
         locators: vec![],
         status: "connected",
@@ -301,7 +303,7 @@ fn peers_summary_omits_absent_services() {
 /// spec, omitting absent optional fields.
 #[test]
 fn ipc_command_serializes_to_spec_wire_shapes() {
-    let peer = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
+    let peer = AgentId::parse(SAMPLE_PEER_A).unwrap();
 
     assert_eq!(
         serde_json::to_value(IpcCommand::Status { req_id: None }).unwrap(),
@@ -322,9 +324,9 @@ fn ipc_command_serializes_to_spec_wire_shapes() {
             req_id: None,
         })
         .unwrap(),
-        serde_json::from_str::<serde_json::Value>(
-            r#"{"cmd":"add_peer","agent_id":"ed25519.0123456789abcdef0123456789abcdef"}"#
-        )
+        serde_json::from_str::<serde_json::Value>(&format!(
+            r#"{{"cmd":"add_peer","agent_id":"{SAMPLE_PEER_A}"}}"#
+        ))
         .unwrap()
     );
     assert_eq!(
@@ -333,9 +335,9 @@ fn ipc_command_serializes_to_spec_wire_shapes() {
             req_id: None,
         })
         .unwrap(),
-        serde_json::from_str::<serde_json::Value>(
-            r#"{"cmd":"remove_peer","agent_id":"ed25519.0123456789abcdef0123456789abcdef"}"#
-        )
+        serde_json::from_str::<serde_json::Value>(&format!(
+            r#"{{"cmd":"remove_peer","agent_id":"{SAMPLE_PEER_A}"}}"#
+        ))
         .unwrap()
     );
     assert_eq!(
@@ -348,9 +350,9 @@ fn ipc_command_serializes_to_spec_wire_shapes() {
             req_id: None,
         })
         .unwrap(),
-        serde_json::from_str::<serde_json::Value>(
-            r#"{"cmd":"send","to":"ed25519.0123456789abcdef0123456789abcdef","kind":"request","payload":{"message":"hi"},"timeout_secs":7}"#
-        )
+        serde_json::from_str::<serde_json::Value>(&format!(
+            r#"{{"cmd":"send","to":"{SAMPLE_PEER_A}","kind":"request","payload":{{"message":"hi"}},"timeout_secs":7}}"#
+        ))
         .unwrap()
     );
 }

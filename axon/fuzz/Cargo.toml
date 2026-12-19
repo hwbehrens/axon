@@ -55,6 +55,6 @@ path = "fuzz_targets/fuzz_ipc_session.rs"
 doc = false
 
 [[bin]]
-name = "fuzz_hybrid_cert"
-path = "fuzz_targets/fuzz_hybrid_cert.rs"
+name = "fuzz_pqc_cert"
+path = "fuzz_targets/fuzz_pqc_cert.rs"
 doc = false

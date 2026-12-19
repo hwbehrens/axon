@@ -1,6 +1,6 @@
 mod envelope;
 
 pub use envelope::{
-    AgentId, Envelope, HYBRID_ED25519_MLDSA65_PUBKEY_LEN, IdentityScheme, MAX_MESSAGE_SIZE,
-    MessageKind, decode, encode, now_millis,
+    AgentId, Envelope, MAX_MESSAGE_SIZE, MLDSA65_PUBKEY_LEN, MessageKind, decode, encode,
+    now_millis,
 };

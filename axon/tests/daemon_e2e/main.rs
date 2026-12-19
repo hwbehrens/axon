@@ -6,7 +6,7 @@ use axon::daemon::{DaemonOptions, run_daemon};
 use axon::identity::Identity;
 use axon::ipc::MAX_IPC_LINE_LENGTH;
 use axon::message::AgentId;
-use axon::peer_directory::{PeerDirectory, PeerIdentity, PeerLocator, PeerStore};
+use axon::peer_directory::{PeerDirectory, PeerLocator, PeerStore};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -108,20 +108,20 @@ async fn prepare_pair_with(
 /// peers.json before the daemons load it.
 async fn enroll_pair(pending: &PendingPair) {
     let directory_a = PeerDirectory::load(
-        AgentId::parse(pending.identity_a.agent_id()).unwrap(),
+        pending.identity_a.agent_id().clone(),
         PeerStore::new(pending.paths_a.peers.clone()),
     )
     .await
     .unwrap();
     let directory_b = PeerDirectory::load(
-        AgentId::parse(pending.identity_b.agent_id()).unwrap(),
+        pending.identity_b.agent_id().clone(),
         PeerStore::new(pending.paths_b.peers.clone()),
     )
     .await
     .unwrap();
     directory_a
         .enroll(
-            PeerIdentity::from_public_key(pending.identity_b.public_key_base64()).unwrap(),
+            pending.identity_b.agent_id().clone(),
             vec![PeerLocator::Socket(
                 format!("127.0.0.1:{}", pending.port_b).parse().unwrap(),
             )],
@@ -130,7 +130,7 @@ async fn enroll_pair(pending: &PendingPair) {
         .unwrap();
     directory_b
         .enroll(
-            PeerIdentity::from_public_key(pending.identity_a.public_key_base64()).unwrap(),
+            pending.identity_a.agent_id().clone(),
             vec![PeerLocator::Socket(
                 format!("127.0.0.1:{}", pending.port_a).parse().unwrap(),
             )],
@@ -257,7 +257,6 @@ fn spawn_with_budget(
         run_daemon(DaemonOptions {
             port: Some(port),
             disable_mdns: true,
-            pqc_only: false,
             axon_root: Some(root_path),
             cancel: Some(task_cancel),
             max_inflight_sends,

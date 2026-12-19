@@ -45,13 +45,12 @@ fuzz_target!(|data: &[u8]| {
         let _ = std::fs::remove_file(&socket_path);
 
         let config = IpcServerConfig {
-            agent_id: "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            agent_id: "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             public_key: "cHVia2V5".to_string(),
             name: Some("fuzz".to_string()),
             version: "0.5.0".to_string(),
             max_client_queue: 64,
             uptime_secs: Arc::new(|| 0),
-            ..IpcServerConfig::default()
         };
 
         let Ok((server, _rx)) = IpcServer::bind(socket_path.clone(), 8, config).await else {
@@ -62,10 +61,12 @@ fuzz_target!(|data: &[u8]| {
         // Typed Agent IDs: parse failures are impossible for these fixed
         // literals, and an unreachable! keeps the target panic-free by
         // construction only if parsing stays infallible here.
-        let from = axon::message::AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-            .expect("fixed literal parses");
-        let to = axon::message::AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-            .expect("fixed literal parses");
+        let from =
+            axon::message::AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("fixed literal parses");
+        let to =
+            axon::message::AgentId::parse("pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba")
+                .expect("fixed literal parses");
         let envelope = Envelope::new(
             from,
             to,

@@ -5,8 +5,9 @@ use super::*;
 #[tokio::test]
 async fn claim_succeeds_again_after_abandoned_attempt() {
     let book = ReconnectBook::default();
-    let peer: AgentId = crate::message::AgentId::parse(&format!("ed25519.{}", "a".repeat(32)))
-        .expect("valid Agent ID");
+    let peer: AgentId =
+        crate::message::AgentId::from_mldsa65_pubkey(&[1u8; crate::message::MLDSA65_PUBKEY_LEN])
+            .expect("valid Agent ID");
 
     let ticket = book
         .claim(peer.clone(), Instant::now())
@@ -29,8 +30,9 @@ async fn claim_succeeds_again_after_abandoned_attempt() {
 #[tokio::test]
 async fn abandoned_with_stale_ticket_leaves_newer_attempt_in_flight() {
     let book = ReconnectBook::default();
-    let peer: AgentId = crate::message::AgentId::parse(&format!("ed25519.{}", "b".repeat(32)))
-        .expect("valid Agent ID");
+    let peer: AgentId =
+        crate::message::AgentId::from_mldsa65_pubkey(&[2u8; crate::message::MLDSA65_PUBKEY_LEN])
+            .expect("valid Agent ID");
 
     let stale = book
         .claim(peer.clone(), Instant::now())

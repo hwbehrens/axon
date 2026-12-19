@@ -3,7 +3,6 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::message::AgentId;
@@ -49,81 +48,6 @@ impl fmt::Display for DirectoryError {
 }
 
 impl std::error::Error for DirectoryError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerIdentity {
-    agent_id: AgentId,
-    public_key: String,
-}
-
-impl PeerIdentity {
-    pub fn from_parts(agent_id: AgentId, public_key: &str) -> Result<Self> {
-        let trimmed = public_key.trim();
-        if agent_id.is_pqc() {
-            if trimmed.is_empty() {
-                return Ok(Self {
-                    agent_id,
-                    public_key: String::new(),
-                });
-            }
-            let bytes = STANDARD
-                .decode(trimmed)
-                .context("peer public key is not valid base64")?;
-            let derived = AgentId::from_hybrid_pubkey_blob(&bytes)?;
-            if agent_id != derived {
-                bail!(
-                    "agent_id {} does not match public key-derived identity {}",
-                    agent_id,
-                    derived
-                );
-            }
-            return Ok(Self {
-                agent_id: derived,
-                public_key: STANDARD.encode(bytes),
-            });
-        }
-        let bytes = STANDARD
-            .decode(trimmed)
-            .context("peer public key is not valid base64")?;
-        let derived = AgentId::from_pubkey_bytes(&bytes)?;
-        if agent_id != derived {
-            bail!(
-                "agent_id {} does not match public key-derived identity {}",
-                agent_id,
-                derived
-            );
-        }
-        Ok(Self {
-            agent_id: derived,
-            public_key: STANDARD.encode(bytes),
-        })
-    }
-
-    /// Construct a hybrid PQC peer identity pinned directly by its 256-bit
-    /// SHA-256 `pq1.<52b32>` fingerprint.
-    pub fn from_pq_fingerprint(agent_id: AgentId) -> Result<Self> {
-        if !agent_id.is_pqc() {
-            bail!("expected a pq1 Agent ID for fingerprint pinning, got {agent_id}");
-        }
-        Ok(Self {
-            agent_id,
-            public_key: String::new(),
-        })
-    }
-
-    pub fn from_public_key(public_key: &str) -> Result<Self> {
-        let agent_id = AgentId::from_pubkey_base64(public_key)?;
-        Self::from_parts(agent_id, public_key)
-    }
-
-    pub fn agent_id(&self) -> &AgentId {
-        &self.agent_id
-    }
-
-    pub fn public_key(&self) -> &str {
-        &self.public_key
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PeerLocator {
@@ -250,7 +174,7 @@ pub enum ObservationSource {
 #[derive(Debug, Clone)]
 pub struct PeerObservation {
     pub id: ObservationId,
-    pub identity: PeerIdentity,
+    pub agent_id: AgentId,
     pub endpoint: Option<SocketAddr>,
     pub display_name: Option<Box<str>>,
     pub source: ObservationSource,
@@ -261,7 +185,6 @@ impl PeerObservation {
     pub fn new(
         id: ObservationId,
         agent_id: AgentId,
-        public_key: &str,
         endpoint: Option<SocketAddr>,
         display_name: Option<Box<str>>,
         source: ObservationSource,
@@ -271,7 +194,7 @@ impl PeerObservation {
         }
         Ok(Self {
             id,
-            identity: PeerIdentity::from_parts(agent_id, public_key)?,
+            agent_id,
             endpoint,
             display_name,
             source,
@@ -288,7 +211,7 @@ pub enum PeerTrust {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerView {
-    pub identity: PeerIdentity,
+    pub agent_id: AgentId,
     pub trust: PeerTrust,
     pub configured_locators: Vec<PeerLocator>,
     pub observed_endpoints: Vec<SocketAddr>,

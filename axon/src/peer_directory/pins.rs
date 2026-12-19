@@ -1,11 +1,13 @@
 //! The published pinning snapshot: the read-only trust view consumed by the
 //! TLS verifiers and the connection-admission gate.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock as StdRwLock};
 
-/// Immutable pin map: `agent_id -> base64 public key`.
-pub type PinningSnapshot = Arc<BTreeMap<String, String>>;
+use crate::message::AgentId;
+
+/// Immutable pin set of enrolled 256-bit `pq1.*` Agent IDs.
+pub type PinningSnapshot = Arc<BTreeSet<AgentId>>;
 
 /// Shared handle to the published pinning snapshot.
 ///
@@ -21,7 +23,7 @@ pub type PinningSnapshot = Arc<BTreeMap<String, String>>;
 /// use axon::peer_directory::PinningSnapshotHandle;
 /// fn probe(handle: PinningSnapshotHandle) {
 ///     // `replace` is crate-private: external callers cannot publish pins.
-///     handle.replace(std::sync::Arc::new(std::collections::BTreeMap::new()));
+///     handle.replace(std::sync::Arc::new(std::collections::BTreeSet::new()));
 /// }
 /// ```
 #[derive(Clone, Debug)]

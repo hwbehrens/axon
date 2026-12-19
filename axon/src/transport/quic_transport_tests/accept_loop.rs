@@ -27,7 +27,8 @@ use serde_json::json;
 use super::fixtures::{make_transport_pair, make_transport_pair_with_options};
 use crate::identity::Identity;
 use crate::message::{AgentId, Envelope, MessageKind};
-use crate::peer_directory::{PeerIdentity, PeerLocator};
+use crate::peer_directory::PeerLocator;
+use crate::transport::tls::pqc_crypto_provider;
 
 /// Client certificate verifier that parks inside server-certificate
 /// verification — before the client sends its own certificate — keeping the
@@ -90,14 +91,12 @@ impl ServerCertVerifier for StallingVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -137,32 +136,30 @@ impl ServerCertVerifier for AcceptAnyVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
 fn client_endpoint(identity: &Identity, verifier: Arc<dyn ServerCertVerifier>) -> quinn::Endpoint {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    let provider = pqc_crypto_provider();
     let cert = identity
         .make_quic_certificate()
         .expect("client certificate");
     let cert_chain = vec![CertificateDer::from(cert.cert_der)];
     let key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(cert_chain, key.into())
         .expect("client auth config");
-    config.alpn_protocols = vec![b"axon/1".to_vec()];
+    config.alpn_protocols = vec![b"axon/2".to_vec()];
     config.enable_early_data = false;
     let quic =
         quinn::crypto::rustls::QuicClientConfig::try_from(config).expect("quic client config");
@@ -371,10 +368,9 @@ async fn handshake_racing_revoke_is_rejected_after_reenroll() {
 
     // 2. Re-enroll B while the epoch bump is still parked: the pin snapshot
     //    lists B again, so only the epoch can reject a stale handshake.
-    let identity_b = PeerIdentity::from_public_key(pair.id_b.public_key_base64()).unwrap();
     pair.directory_a
         .enroll(
-            identity_b,
+            agent_b.clone(),
             vec![PeerLocator::Socket(pair.transport_b.local_addr().unwrap())],
         )
         .await

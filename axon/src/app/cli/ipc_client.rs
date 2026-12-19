@@ -36,18 +36,12 @@ pub struct StatusReply {
     pub peers_connected: u64,
     pub messages_sent: u64,
     pub messages_received: u64,
-    #[serde(default)]
-    pub crypto_policy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WhoamiReply {
     pub agent_id: String,
     pub public_key: String,
-    #[serde(default)]
-    pub pq_agent_id: Option<String>,
-    #[serde(default)]
-    pub crypto_policy: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     pub version: String,
@@ -57,8 +51,6 @@ pub struct WhoamiReply {
 #[derive(Debug, Deserialize)]
 pub struct PeerEntry {
     pub agent_id: String,
-    #[allow(dead_code)]
-    pub public_key: String,
     pub trust: String,
     pub locators: Vec<String>,
     pub status: String,

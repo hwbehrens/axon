@@ -14,12 +14,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::identity::extract_hybrid_pubkey_from_cert_der;
+use crate::identity::extract_mldsa65_pubkey_from_cert_der;
 use crate::message::{AgentId, Envelope, MessageKind};
 
 use super::MAX_MESSAGE_SIZE_USIZE;
 use super::quic_transport::ResponseHandlerFn;
-use super::tls::extract_ed25519_pubkey_from_cert_der;
 
 // ---------------------------------------------------------------------------
 // Framing helpers — stream-delimited read/write on QUIC streams
@@ -294,11 +293,8 @@ pub(crate) fn derive_peer_id_from_connection(connection: &quinn::Connection) -> 
     let cert = certs
         .first()
         .ok_or_else(|| anyhow!("peer certificate chain is empty"))?;
-    if let Ok(pubkeys) = extract_hybrid_pubkey_from_cert_der(cert.as_ref()) {
-        return AgentId::from_hybrid_pubkey_bytes(&pubkeys.ed25519, &pubkeys.mldsa65);
-    }
-    let pubkey = extract_ed25519_pubkey_from_cert_der(cert.as_ref())?;
-    AgentId::from_pubkey_bytes(&pubkey)
+    let pubkey = extract_mldsa65_pubkey_from_cert_der(cert.as_ref())?;
+    AgentId::from_mldsa65_pubkey(&pubkey)
 }
 
 fn overwrite_authenticated_identity(

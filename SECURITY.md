@@ -32,7 +32,7 @@ The following areas are in scope for security reports:
 
 | Component | Examples |
 |-----------|----------|
-| **Identity & key handling** | Ed25519 key generation, agent ID derivation, key material leakage |
+| **Identity & key handling** | ML-DSA-65 key generation, agent ID derivation, key material leakage |
 | **Transport (QUIC/TLS)** | TLS 1.3 configuration, certificate validation, handshake bypasses |
 | **Peer pinning & authentication** | Accepting unpinned peers, identity/certificate mismatches |
 | **Message sequencing & replay** | Stream-role confusion, duplicate/replayed envelopes, or application idempotency assumptions |

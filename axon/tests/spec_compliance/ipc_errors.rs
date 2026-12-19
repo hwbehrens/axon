@@ -14,7 +14,6 @@ const ALL_CODES: &[IpcErrorCode] = &[
     IpcErrorCode::CommandTooLarge,
     IpcErrorCode::PeerNotFound,
     IpcErrorCode::PeerNotObserved,
-    IpcErrorCode::PeerConflict,
     IpcErrorCode::SelfSend,
     IpcErrorCode::PeerUnreachable,
     IpcErrorCode::Timeout,

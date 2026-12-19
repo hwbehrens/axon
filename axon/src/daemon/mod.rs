@@ -31,7 +31,7 @@ pub use lockfile::{
     MAX_LOCK_PID_BYTES, path_refers_to_same_file, pid_is_alive, try_lock_exclusive,
 };
 
-use crate::config::{AxonPaths, Config, CryptoPolicy};
+use crate::config::{AxonPaths, Config};
 use crate::discovery::{DiscoveryEvent, MdnsAdvertisement, run_mdns_discovery};
 use crate::identity::Identity;
 use crate::ipc::{IpcServer, IpcServerConfig};
@@ -59,7 +59,6 @@ const PEER_EDIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct DaemonOptions {
     pub port: Option<u16>,
     pub disable_mdns: bool,
-    pub pqc_only: bool,
     pub axon_root: Option<PathBuf>,
     pub cancel: Option<CancellationToken>,
     /// Overrides MAX_INFLIGHT_SENDS; intended for tests that need a small,
@@ -108,10 +107,8 @@ async fn run_daemon_inner(
     let daemon_lock = DaemonLock::acquire(&paths.daemon_lock)?;
     let config = Config::load(&paths.config).await?;
     let port = config.effective_port(opts.port);
-    let crypto_policy = config.effective_crypto_policy(opts.pqc_only);
     let identity = Identity::load_or_generate(&paths)?;
-    let local_agent_id = AgentId::parse(identity.agent_id())?;
-    let local_pq_agent_id = AgentId::parse(identity.pq_agent_id())?;
+    let local_agent_id = identity.agent_id().clone();
     if crate::message::now_millis() == 0 {
         anyhow::bail!("system clock appears invalid; configure system time before starting AXON");
     }
@@ -121,49 +118,29 @@ async fn run_daemon_inner(
     let directory = load_directory(
         &paths,
         local_agent_id.clone(),
-        local_pq_agent_id.clone(),
         #[cfg(test)]
         save_pause,
     )
     .await?;
-    let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, crypto_policy, start).await?;
+    let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, start).await?;
     let broker = RequestBroker::new(local_agent_id.clone());
-    let transport = bind_transport(
-        port,
-        crypto_policy,
-        &identity,
-        &cancel,
-        &ipc,
-        &broker,
-        &directory,
-    )
-    .await?;
+    let transport = bind_transport(port, &identity, &cancel, &ipc, &broker, &directory).await?;
 
     let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
     info!(
         agent_id = %local_agent_id,
-        pq_agent_id = %local_pq_agent_id,
         port = bound_port,
-        crypto_policy = %crypto_policy,
         "starting AXON daemon"
     );
 
-    let (discovery_rx, mut tasks) = spawn_background_tasks(
-        &opts,
-        &local_agent_id,
-        &local_pq_agent_id,
-        crypto_policy,
-        &identity,
-        bound_port,
-        cancel.clone(),
-    );
+    let (discovery_rx, mut tasks) =
+        spawn_background_tasks(&opts, &local_agent_id, bound_port, cancel.clone());
     let ctx = DaemonContext {
         ipc: ipc.clone(),
         directory: directory.clone(),
         transport: transport.clone(),
         broker,
         local_agent_id,
-        local_pq_agent_id,
         counters: Arc::new(Counters::default()),
         start,
         manifest_cache: ManifestCache::new(),
@@ -207,7 +184,6 @@ async fn run_daemon_inner(
 async fn load_directory(
     paths: &AxonPaths,
     local_agent_id: AgentId,
-    local_pq_agent_id: AgentId,
     #[cfg(test)] save_pause: Option<Arc<crate::peer_directory::SavePause>>,
 ) -> Result<PeerDirectory> {
     #[cfg(test)]
@@ -217,24 +193,18 @@ async fn load_directory(
     };
     #[cfg(not(test))]
     let store = PeerStore::new(paths.peers.clone());
-    PeerDirectory::load(local_agent_id, store)
-        .await?
-        .with_local_pq_id(local_pq_agent_id)
-        .await
+    PeerDirectory::load(local_agent_id, store).await
 }
 
 async fn bind_ipc(
     paths: &AxonPaths,
     identity: &Identity,
     config: &Config,
-    crypto_policy: CryptoPolicy,
     start: Instant,
 ) -> Result<(IpcServer, mpsc::Receiver<crate::ipc::CommandEvent>)> {
     let ipc_config = IpcServerConfig {
         agent_id: identity.agent_id().to_string(),
         public_key: identity.public_key_base64().to_string(),
-        pq_agent_id: Some(identity.pq_agent_id().to_string()),
-        crypto_policy: Some(crypto_policy.as_str().to_string()),
         name: config.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_client_queue: MAX_CLIENT_QUEUE,
@@ -243,62 +213,31 @@ async fn bind_ipc(
     IpcServer::bind(paths.socket.clone(), MAX_IPC_CLIENTS, ipc_config).await
 }
 
-struct TransportBindParams<'a> {
-    port: u16,
-    crypto_policy: CryptoPolicy,
-    identity: &'a Identity,
-    cancel: &'a CancellationToken,
-    ipc: &'a IpcServer,
-    broker: &'a RequestBroker,
-    directory: &'a PeerDirectory,
-}
-
 async fn bind_transport(
     port: u16,
-    crypto_policy: CryptoPolicy,
     identity: &Identity,
     cancel: &CancellationToken,
     ipc: &IpcServer,
     broker: &RequestBroker,
     directory: &PeerDirectory,
 ) -> Result<ConnectionManager> {
-    bind_transport_inner(TransportBindParams {
-        port,
-        crypto_policy,
-        identity,
-        cancel,
-        ipc,
-        broker,
-        directory,
-    })
-    .await
-}
-
-async fn bind_transport_inner(params: TransportBindParams<'_>) -> Result<ConnectionManager> {
-    let response_handler = make_response_handler(params.ipc.clone(), params.broker.clone());
-    let bind_addr = format!("0.0.0.0:{}", params.port)
+    let response_handler = make_response_handler(ipc.clone(), broker.clone());
+    let bind_addr = format!("0.0.0.0:{port}")
         .parse()
         .context("invalid QUIC bind address")?;
     let config = TransportConfig {
-        cancel: params.cancel.clone(),
+        cancel: cancel.clone(),
         max_connections: MAX_CONNECTIONS,
         keepalive: KEEPALIVE,
         idle_timeout: IDLE_TIMEOUT,
         response_handler: Some(response_handler),
         inbound_read_timeout: INBOUND_READ_TIMEOUT,
-        crypto_policy: params.crypto_policy,
     };
-    match ConnectionManager::bind_cancellable(
-        bind_addr,
-        params.identity,
-        params.directory.clone(),
-        config,
-    )
-    .await
+    match ConnectionManager::bind_cancellable(bind_addr, identity, directory.clone(), config).await
     {
         Ok(transport) => Ok(transport),
         Err(error) => {
-            if let Err(cleanup_error) = params.ipc.shutdown().await {
+            if let Err(cleanup_error) = ipc.shutdown().await {
                 warn!(error = %cleanup_error, "failed cleaning IPC after transport startup error");
             }
             Err(error)
@@ -309,9 +248,6 @@ async fn bind_transport_inner(params: TransportBindParams<'_>) -> Result<Connect
 fn spawn_background_tasks(
     opts: &DaemonOptions,
     local_agent_id: &AgentId,
-    local_pq_agent_id: &AgentId,
-    crypto_policy: CryptoPolicy,
-    identity: &Identity,
     bound_port: u16,
     cancel: CancellationToken,
 ) -> (Option<mpsc::Receiver<DiscoveryEvent>>, JoinSet<Result<()>>) {
@@ -323,9 +259,6 @@ fn spawn_background_tasks(
         let (discovery_tx, discovery_rx) = mpsc::channel(256);
         let advertisement = MdnsAdvertisement {
             agent_id: local_agent_id.clone(),
-            pubkey: identity.public_key_base64().to_string(),
-            pq_agent_id: Some(local_pq_agent_id.clone()),
-            crypto_policy,
             port: bound_port,
         };
         tasks.spawn(run_mdns_discovery(advertisement, discovery_tx, cancel));

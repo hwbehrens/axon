@@ -24,9 +24,11 @@ mod adversarial {
 // =========================================================================
 
 pub(crate) fn agent_a() -> axon::message::AgentId {
-    axon::message::AgentId::parse("ed25519.a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8").unwrap()
+    axon::message::AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap()
 }
 
 pub(crate) fn agent_b() -> axon::message::AgentId {
-    axon::message::AgentId::parse("ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3").unwrap()
+    axon::message::AgentId::parse("pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba")
+        .unwrap()
 }

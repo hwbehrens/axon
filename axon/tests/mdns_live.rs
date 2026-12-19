@@ -40,7 +40,7 @@ async fn wait_for_observation(
             .context("timed out waiting for a Bonjour observation")?
             .context("Bonjour discovery task closed before observing the peer")?;
         if let DiscoveryEvent::Observed(observation) = event
-            && observation.identity.agent_id() == expected
+            && &observation.agent_id == expected
         {
             return Ok(observation);
         }
@@ -55,8 +55,8 @@ async fn exercise_discovery(
     paths_a: &AxonPaths,
     paths_b: &AxonPaths,
 ) -> Result<()> {
-    let agent_a = AgentId::parse(identity_a.agent_id())?;
-    let agent_b = AgentId::parse(identity_b.agent_id())?;
+    let agent_a = identity_a.agent_id().clone();
+    let agent_b = identity_b.agent_id().clone();
     let observation_a = wait_for_observation(receiver_a, &agent_b).await?;
     let observation_b = wait_for_observation(receiver_b, &agent_a).await?;
 
@@ -87,7 +87,7 @@ async fn exercise_discovery(
             .list()
             .await
             .into_iter()
-            .find(|peer| peer.identity.agent_id() == remote)
+            .find(|peer| &peer.agent_id == remote)
             .with_context(|| format!("Bonjour candidate missing from directory {label}"))?;
         ensure!(
             peer.trust == PeerTrust::Candidate,
@@ -98,7 +98,7 @@ async fn exercise_discovery(
                 .pinning_snapshot()
                 .read()
                 .map_err(|_| anyhow::anyhow!("pinning snapshot lock poisoned"))?
-                .contains_key(remote.as_str()),
+                .contains(remote),
             "Bonjour observation must not populate the pinning snapshot in directory {label}"
         );
     }
@@ -112,18 +112,15 @@ async fn exercise_discovery(
         .await
         .context("failed to explicitly enroll candidate A")?;
 
-    for (directory, remote, public_key, label) in [
-        (&directory_a, &agent_b, identity_b.public_key_base64(), "A"),
-        (&directory_b, &agent_a, identity_a.public_key_base64(), "B"),
-    ] {
+    for (directory, remote, label) in [(&directory_a, &agent_b, "A"), (&directory_b, &agent_a, "B")]
+    {
         ensure!(
             directory
                 .pinning_snapshot()
                 .read()
                 .map_err(|_| anyhow::anyhow!("pinning snapshot lock poisoned"))?
-                .get(remote.as_str())
-                .is_some_and(|pinned_key| pinned_key == public_key),
-            "explicit enrollment must publish the observed public key in directory {label}'s pinning snapshot"
+                .contains(remote),
+            "explicit enrollment must publish the observed Agent ID in directory {label}'s pinning snapshot"
         );
     }
     Ok(())
@@ -146,8 +143,8 @@ async fn live_bonjour_discovers_candidates_before_explicit_enrollment() {
     let paths_b = AxonPaths::from_root(root_b.path().to_path_buf());
     let identity_a = Identity::load_or_generate(&paths_a).expect("identity A");
     let identity_b = Identity::load_or_generate(&paths_b).expect("identity B");
-    let agent_a = AgentId::parse(identity_a.agent_id()).expect("Agent ID A");
-    let agent_b = AgentId::parse(identity_b.agent_id()).expect("Agent ID B");
+    let agent_a = identity_a.agent_id().clone();
+    let agent_b = identity_b.agent_id().clone();
 
     let (sender_a, mut receiver_a) = mpsc::channel(64);
     let (sender_b, mut receiver_b) = mpsc::channel(64);
@@ -156,9 +153,6 @@ async fn live_bonjour_discovers_candidates_before_explicit_enrollment() {
     let task_a = tokio::spawn(run_mdns_discovery(
         MdnsAdvertisement {
             agent_id: agent_a,
-            pubkey: identity_a.public_key_base64().to_owned(),
-            pq_agent_id: None,
-            crypto_policy: axon::config::CryptoPolicy::Hybrid,
             port: free_port(),
         },
         sender_a,
@@ -167,9 +161,6 @@ async fn live_bonjour_discovers_candidates_before_explicit_enrollment() {
     let task_b = tokio::spawn(run_mdns_discovery(
         MdnsAdvertisement {
             agent_id: agent_b,
-            pubkey: identity_b.public_key_base64().to_owned(),
-            pq_agent_id: None,
-            crypto_policy: axon::config::CryptoPolicy::Hybrid,
             port: free_port(),
         },
         sender_b,

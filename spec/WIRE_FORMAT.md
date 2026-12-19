@@ -18,9 +18,8 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 AXON is a secure point-to-point messaging protocol over:
 
 - **QUIC** over UDP (via QUIC streams)
-- **TLS 1.3** with **hybrid post-quantum key exchange (`X25519MLKEM768`, FIPS 203)** and **mutual TLS (mTLS)**:
-  - **`axon/2` (hybrid PQC):** composite **Ed25519 + ML-DSA-65 (FIPS 204)** certificates pinned by full 256-bit `pq1.<52 base32>` Agent IDs, exclusively over `X25519MLKEM768`.
-  - **`axon/1` (legacy transition):** Ed25519 certificates pinned by `ed25519.<32 hex>` Agent IDs (`X25519MLKEM768` preferred, `X25519` fallback; disabled under `crypto_policy: pqc_only`).
+- **TLS 1.3** with **pure post-quantum key exchange (`ML-KEM-768`, FIPS 203)** and **mutual TLS (mTLS)**:
+  - **`axon/2`:** RFC 9881 **ML-DSA-65 (FIPS 204)** certificates pinned by full 256-bit `pq1.<52 base32>` Agent IDs, exclusively over `NamedGroup::MLKEM768` (`0x0201`) and `SignatureScheme::ML_DSA_65` (`0x0905`).
 - **JSON** message encoding, delimited by QUIC stream FIN
 - **One application message per QUIC stream** (both uni and bidi)
 
@@ -35,44 +34,33 @@ There are two interfaces with separate normative contracts:
 
 ### 2.1 Key material
 
-Each daemon maintains persistent hybrid signing key material:
+Each daemon maintains a persistent post-quantum signing keypair:
 
-- **Ed25519:** 32-byte private seed, 32-byte public key.
 - **ML-DSA-65 (NIST FIPS 204):** 32-byte private seed `xi`, 1,952-byte verifying key.
-- **Canonical composite public key blob (1,984 bytes):** `ed25519_pk (32 bytes) || mldsa65_pk (1,952 bytes)`.
 
 ### 2.2 Agent ID derivation (normative)
 
-**Hybrid PQC Agent ID (`pq1`, normative for `axon/2`):**
+**Post-Quantum Agent ID (`pq1`, normative for `axon/2`):**
 
-1. Compute `SHA-256(b"axon-pq1-identity-v1\0" || ed25519_pk (32 B) || mldsa65_pk (1,952 B))` (full 32-byte / 256-bit digest).
+1. Compute `SHA-256(b"axon-pq1-mldsa65-v1\0" || mldsa65_pk (1,952 B))` (full 32-byte / 256-bit digest).
 2. Encode all 32 bytes as **lowercase unpadded RFC 4648 base32** (`[a-z2-7]`, 52 characters; the 4 trailing padding bits MUST be zero).
 3. Prepend the algorithm prefix `pq1.`.
 
 Result: `pq1.` followed by **52 ASCII base32 characters** (total 56 characters; fits inside a single 63-byte DNS label for TLS SNI and provides 128-bit quantum Grover preimage resistance).
 
-**Legacy Ed25519 Agent ID (`ed25519`, normative for `axon/1`):**
-
-1. Compute `SHA-256(ed25519_pk)` (32-byte digest).
-2. Take the **first 16 bytes** of the digest.
-3. Encode as **lowercase hex**, 2 hex chars per byte.
-4. Prepend `ed25519.` (total 40 characters).
-
 **Conformance:**
-- Implementations **MUST** compute both Agent ID formats exactly as above, emit canonical lowercase encodings, reject non-canonical base32 padding bits, and reject unknown prefixes.
+- Implementations **MUST** compute the `pq1` Agent ID exactly as above, emit canonical lowercase encodings, reject non-canonical base32 padding bits, and reject unknown or legacy prefixes (including `ed25519.`).
 - The separator **MUST** be `.` (dot) so Agent IDs are valid DNS names for TLS SNI.
 
-### 2.3 QUIC/TLS certificates, key exchange, and composite signatures (normative)
+### 2.3 QUIC/TLS certificates, key exchange, and signatures (normative)
 
-- **Key exchange (`X25519MLKEM768`):** Implementations **MUST** support IETF `draft-ietf-tls-ecdhe-mlkem` `NamedGroup::X25519MLKEM768` (`0x11ec`): 1,216-byte client share (`mlkem768_ek (1184) || x25519_pk (32)`), 1,120-byte server share (`mlkem768_ct (1088) || x25519_pk (32)`), 64-byte shared secret (`mlkem768_ss (32) || x25519_ss (32)`). Connections to `pq1.*` peers and all connections under `crypto_policy: pqc_only` **MUST** require `X25519MLKEM768` with no classical fallback.
-- **Composite X.509v3 certificate (`axon/2`):** Ephemeral self-signed X.509v3 DER certificate whose `SubjectPublicKeyInfo` uses IETF LAMPS composite OID `1.3.6.1.5.5.7.6.48` (`id-MLDSA65-Ed25519-SHA512`), absent algorithm parameters, 0 unused BIT STRING bits, and the 1,984-byte composite public key blob.
-- **Composite TLS 1.3 signature (`axon/2`):** Private-use `SignatureScheme` `0xfe09` (RFC 8446 §4.2.3). Wire signature is 3,373 bytes: `ed25519_sig (64 B) || mldsa65_sig (3,309 B)`, where Ed25519 signs `b"axon-pq1-tls13-v1\0" || message` and ML-DSA-65 signs `message` with FIPS 204 context `b"axon-pq1-tls13-v1"`. Verifiers **MUST** require both component signatures to verify.
-- **Legacy X.509v3 certificate (`axon/1`):** Ephemeral self-signed Ed25519 certificate (RFC 8410 SPKI OID `1.3.101.112`, absent parameters, 0 unused bits, 32-byte key). Used only when `crypto_policy: hybrid` and peers enroll an `ed25519.*` identity.
+- **Key exchange (`ML-KEM-768`):** Implementations **MUST** strictly require IETF `draft-ietf-tls-mlkem` `NamedGroup::MLKEM768` (`0x0201`): 1,184-byte client encapsulation key, 1,088-byte server ciphertext, 32-byte shared secret. Classical key exchanges (`X25519`, P-256, etc.) **MUST NOT** be offered or accepted.
+- **X.509v3 certificate (`axon/2`):** Ephemeral self-signed X.509v3 DER certificate whose `SubjectPublicKeyInfo` uses RFC 9881 / NIST OID `2.16.840.1.101.3.4.3.18` (`id-ml-dsa-65`), absent algorithm parameters, 0 unused BIT STRING bits, and the raw 1,952-byte ML-DSA-65 verifying key.
+- **TLS 1.3 signature (`axon/2`):** IETF `draft-ietf-tls-mldsa` `SignatureScheme::ML_DSA_65` (`0x0905`, 3,309-byte FIPS 204 ML-DSA-65 signature). Verifiers **MUST** accept `ML_DSA_65` exclusively and reject all classical or TLS 1.2 signature schemes.
 
 ### 2.4 ALPN (normative)
 
-- Under `crypto_policy: hybrid`, servers **MUST** advertise `["axon/2", "axon/1"]`; clients dialing `pq1.*` peers **MUST** advertise `["axon/2"]` exclusively and clients dialing `ed25519.*` peers **MUST** advertise `["axon/1"]`.
-- Under `crypto_policy: pqc_only`, both clients and servers **MUST** advertise `["axon/2"]` exclusively and reject `axon/1` peers.
+Both clients and servers **MUST** advertise `["axon/2"]` exclusively and reject connections that fail to negotiate `axon/2`.
 
 ---
 
@@ -93,7 +81,7 @@ Either side may initiate a connection to an enrolled peer. Discovery alone does 
 
 When initiating an outbound QUIC connection to a peer with Agent ID `REMOTE_ID`:
 
-- The client **MUST** set the TLS Server Name (SNI) to the full typed Agent ID string (e.g. `ed25519.a1b2...`). The dot separator ensures the Agent ID is a valid DNS name for SNI purposes.
+- The client **MUST** set the TLS Server Name (SNI) to the full typed Agent ID string (e.g. `pq1.<52 base32>`). The dot separator ensures the Agent ID is a valid DNS name for SNI purposes.
 
 This SNI value is used as an *identity label* for certificate verification (not DNS).
 
@@ -101,15 +89,14 @@ This SNI value is used as an *identity label* for certificate verification (not 
 
 Given:
 - Expected remote agent id: `REMOTE_ID` (from the enrolled pin set)
-- Peer certificate with Ed25519 public key `CERT_PUBKEY` (32 bytes)
+- Peer certificate with RFC 9881 ML-DSA-65 verifying key `CERT_PUBKEY` (1,952 bytes)
 
 Client verification MUST enforce:
 
-1. `DERIVED_ID = "ed25519." + hex(SHA256(CERT_PUBKEY)[0..16])`  
+1. `DERIVED_ID = "pq1." + base32(SHA256(b"axon-pq1-mldsa65-v1\0" || CERT_PUBKEY))`  
    **MUST equal** `REMOTE_ID` (from SNI / intended peer id).
 2. The peer must be explicitly enrolled.
-   The daemon's current pinning snapshot holds a map of `agent_id → base64(pubkey)` and **rejects** if there is no entry. An mDNS observation alone MUST NOT create this entry.
-3. The enrolled pinning snapshot's value for `REMOTE_ID` **MUST** match `base64(CERT_PUBKEY)` exactly.
+   The daemon's current pinning snapshot holds an immutable set of enrolled 256-bit `pq1.*` `AgentId`s and **rejects** if `REMOTE_ID` is absent. An mDNS observation alone MUST NOT add an entry.
 
 If any check fails: the connection is rejected at TLS verification.
 
@@ -117,11 +104,11 @@ If any check fails: the connection is rejected at TLS verification.
 
 Server verification MUST enforce:
 
-1. Extract Ed25519 public key `CERT_PUBKEY` from the client certificate.
+1. Extract the 1,952-byte ML-DSA-65 verifying key `CERT_PUBKEY` from the client certificate.
 2. Compute `DERIVED_ID` from `CERT_PUBKEY` as in §2.2.
-3. Require that the daemon's enrolled pinning snapshot has an entry for `DERIVED_ID` and its value equals `base64(CERT_PUBKEY)` exactly.
+3. Require that `DERIVED_ID` is present in the daemon's enrolled pinning snapshot.
 
-If unknown (no expected key recorded), the connection is rejected.
+If unknown (not enrolled), the connection is rejected.
 
 **Operational implication:** A peer must be intentionally enrolled *before* an inbound connection will be accepted. An implementation MAY surface the validated identity from a rejected unknown handshake as an untrusted local candidate, but MUST NOT admit it automatically.
 
@@ -315,11 +302,11 @@ side-effect free; answers stay fresh across manifest refreshes).
 
 ### 7.1 Peer pinning requirements (normative)
 
-TLS verification consults the daemon's current enrolled-pin snapshot, which maintains an "expected peer pubkeys" map:
+TLS verification consults the daemon's current enrolled-pin snapshot, which maintains an immutable set of enrolled 256-bit `pq1.*` Agent IDs:
 
-- A peer's base64 Ed25519 public key **MUST** be explicitly enrolled before initiating or accepting a connection.
+- A peer's `pq1.*` Agent ID **MUST** be explicitly enrolled before initiating or accepting a connection.
 - If a peer is unknown at connect time, the connection is rejected at TLS verification.
-- Discovery observations MUST NOT mutate this snapshot. Once enrolled, a conflicting key for the same Agent ID MUST be rejected rather than replacing the pin.
+- Discovery observations MUST NOT mutate this snapshot. Because each `pq1.*` Agent ID is a 256-bit SHA-256 commitment to the peer's exact ML-DSA-65 verifying key, a different key cannot match an enrolled pin.
 
 ### 7.2 Reconnection and backoff
 
@@ -407,9 +394,7 @@ The local Unix-domain-socket protocol is normatively specified only by [`IPC.md`
 
 | Key | Value | Format |
 |-----|-------|--------|
-| `pq_agent_id` | Hybrid PQC Agent ID | Typed `pq1.<52 base32 chars>` (256-bit fingerprint pin) |
-| `agent_id` | Agent ID | `pq1.<52 base32 chars>` under `pqc_only`, or legacy `ed25519.<32 hex chars>` under `hybrid` |
-| `pubkey` | Legacy Ed25519 public key | Standard base64 (RFC 4648), no whitespace (omitted under `pqc_only`) |
+| `agent_id` | Post-Quantum Agent ID | Typed `pq1.<52 base32 chars>` (256-bit fingerprint pin) |
 
 ### 11.3 Staleness and refresh
 
@@ -419,7 +404,7 @@ The local Unix-domain-socket protocol is normatively specified only by [`IPC.md`
 
 ### 11.4 Interaction with TLS pinning
 
-Discovery **MUST NOT** populate the enrolled pinning snapshot used by TLS verification (§3.2). It produces untrusted candidates only. A same-user local enrollment action must validate and persist the candidate before its `agent_id → pubkey(base64)` mapping becomes available to TLS.
+Discovery **MUST NOT** populate the enrolled pinning snapshot used by TLS verification (§3.2). It produces untrusted candidates only. A same-user local enrollment action must validate and persist the candidate before its `pq1.*` Agent ID becomes available to TLS.
 
 ---
 
@@ -448,9 +433,9 @@ Discovery **MUST NOT** populate the enrolled pinning snapshot used by TLS verifi
 
 A compatible implementation MUST:
 
-1. Use QUIC with TLS 1.3 and mutual TLS (mTLS).
-2. Use Ed25519 keys in X.509 certs and derive Agent ID exactly per §2.2.
-3. Verify peers by extracting Ed25519 pubkey from the presented cert and enforcing pinning (§3.2).
+1. Use QUIC with TLS 1.3 (`ML-KEM-768` key exchange, ALPN `axon/2`) and mutual TLS (mTLS).
+2. Use RFC 9881 ML-DSA-65 keys in X.509v3 certs (`SignatureScheme::ML_DSA_65`) and derive the 256-bit `pq1` Agent ID exactly per §2.2.
+3. Verify peers by extracting the 1,952-byte ML-DSA-65 verifying key from the presented cert and enforcing pinning (§3.2).
 4. Set SNI to remote Agent ID for outbound connections (§3.2.1).
 5. Use one-message-per-stream with QUIC stream FIN as delimiter — no length prefix (§4, §5).
 6. Encode envelopes as UTF-8 JSON, max 65,536 bytes body (§6).
@@ -463,5 +448,5 @@ A compatible implementation MUST:
 
 - `"ref"` is usually **omitted** from JSON, not `null`. Accept both.
 - The reference daemon auto-responds to unhandled bidi requests with `kind: "error"`, code `"unhandled"`.
-- TLS pinning requires the peer's pubkey to be explicitly enrolled **before** connection; discovery alone is insufficient and unknown inbound connections are rejected during TLS verification.
+- TLS pinning requires the peer's `pq1` Agent ID to be explicitly enrolled **before** connection; discovery alone is insufficient and unknown inbound connections are rejected during TLS verification.
 - Authentication is via mTLS only. Once the QUIC handshake completes successfully, the connection is fully authenticated and all message kinds are accepted immediately.

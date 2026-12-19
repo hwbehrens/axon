@@ -2,11 +2,11 @@ use super::*;
 use serde_json::json;
 
 fn agent_a() -> AgentId {
-    AgentId::parse("ed25519.a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4").unwrap()
+    AgentId::from_mldsa65_pubkey(&[1u8; crate::message::MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 fn agent_b() -> AgentId {
-    AgentId::parse("ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3").unwrap()
+    AgentId::from_mldsa65_pubkey(&[2u8; crate::message::MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 #[test]

@@ -6,10 +6,8 @@
 //! peer-directory redesign, adapted to intentional enrollment (DEC-012)
 //! and generation-checked reconnect (DEC-014).
 
-use axon::peer_directory::{
-    MAX_ENROLLED_PEERS, PeerDirectory, PeerIdentity, PeerLocator, PeerStore,
-};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use axon::message::MLDSA65_PUBKEY_LEN;
+use axon::peer_directory::{MAX_ENROLLED_PEERS, PeerDirectory, PeerLocator, PeerStore};
 
 use super::*;
 
@@ -33,16 +31,12 @@ async fn add_peer_via_ipc_connects_without_restart() {
     .await;
     assert_eq!(rejected["error"], "peer_not_found");
 
-    let token_for_b = axon::peer_token::encode(
-        identity_b.public_key_base64(),
-        &format!("127.0.0.1:{port_b}"),
-    )
-    .expect("valid peer token");
-    let token_for_a = axon::peer_token::encode(
-        identity_a.public_key_base64(),
-        &format!("127.0.0.1:{port_a}"),
-    )
-    .expect("valid peer token");
+    let token_for_b =
+        axon::peer_token::encode(identity_b.agent_id(), &format!("127.0.0.1:{port_b}"))
+            .expect("valid peer token");
+    let token_for_a =
+        axon::peer_token::encode(identity_a.agent_id(), &format!("127.0.0.1:{port_a}"))
+            .expect("valid peer token");
     let enrolled_a = ipc_command(
         &daemon_a.paths.socket,
         json!({ "cmd": "add_peer", "token": token_for_b }),
@@ -73,7 +67,7 @@ async fn add_peer_via_ipc_connects_without_restart() {
     // Enrollment is durable: the peer store on disk records the peer.
     let stored = std::fs::read_to_string(&daemon_a.paths.peers).unwrap();
     assert!(
-        stored.contains(identity_b.agent_id()),
+        stored.contains(identity_b.agent_id().as_str()),
         "peers.json must record the enrolled Agent ID"
     );
 
@@ -95,17 +89,16 @@ async fn send_to_unreachable_enrolled_peer_returns_error() {
 
     // Enroll a peer whose port has no listener.
     let dead_port = free_port();
-    let remote_key = STANDARD.encode([7u8; 32]);
-    let remote_id = axon::peer_token::derive_agent_id_from_pubkey_base64(&remote_key).unwrap();
+    let remote_id = AgentId::from_mldsa65_pubkey(&[7u8; MLDSA65_PUBKEY_LEN]).unwrap();
     let directory = PeerDirectory::load(
-        AgentId::parse(identity.agent_id()).unwrap(),
+        identity.agent_id().clone(),
         PeerStore::new(paths.peers.clone()),
     )
     .await
     .unwrap();
     directory
         .enroll(
-            PeerIdentity::from_public_key(&remote_key).unwrap(),
+            remote_id.clone(),
             vec![PeerLocator::Socket(
                 format!("127.0.0.1:{dead_port}").parse().unwrap(),
             )],
@@ -146,16 +139,16 @@ async fn ipc_stays_responsive_during_reconnect_churn_and_shutdown_is_bounded() {
     let identity = Identity::load_or_generate(&paths).unwrap();
 
     let dead_port = free_port();
-    let remote_key = STANDARD.encode([9u8; 32]);
+    let remote_id = AgentId::from_mldsa65_pubkey(&[9u8; MLDSA65_PUBKEY_LEN]).unwrap();
     let directory = PeerDirectory::load(
-        AgentId::parse(identity.agent_id()).unwrap(),
+        identity.agent_id().clone(),
         PeerStore::new(paths.peers.clone()),
     )
     .await
     .unwrap();
     directory
         .enroll(
-            PeerIdentity::from_public_key(&remote_key).unwrap(),
+            remote_id,
             vec![PeerLocator::Socket(
                 format!("127.0.0.1:{dead_port}").parse().unwrap(),
             )],
@@ -206,25 +199,22 @@ async fn enrollment_rejects_peers_beyond_the_configured_bound() {
     let identity = Identity::load_or_generate(&paths).unwrap();
 
     let directory = PeerDirectory::load(
-        AgentId::parse(identity.agent_id()).unwrap(),
+        identity.agent_id().clone(),
         PeerStore::new(paths.peers.clone()),
     )
     .await
     .unwrap();
     for seed in 0..MAX_ENROLLED_PEERS {
-        // Distinct 32-byte keys via a unique big-endian index prefix; the
-        // Agent ID derives from the key, so every enrollment is a new
-        // identity.
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = [0u8; MLDSA65_PUBKEY_LEN];
         key_bytes[..2].copy_from_slice(&(seed as u16).to_be_bytes());
-        let peer = PeerIdentity::from_public_key(&STANDARD.encode(key_bytes)).unwrap();
+        let peer = AgentId::from_mldsa65_pubkey(&key_bytes).unwrap();
         directory
-            .enroll(peer.clone(), Vec::new())
+            .enroll(peer, Vec::new())
             .await
             .unwrap_or_else(|err| panic!("enroll {seed} failed: {err}"));
     }
 
-    let overflow = PeerIdentity::from_public_key(&STANDARD.encode([255u8; 32])).unwrap();
+    let overflow = AgentId::from_mldsa65_pubkey(&[255u8; MLDSA65_PUBKEY_LEN]).unwrap();
     let result = directory.enroll(overflow, Vec::new()).await;
     assert!(
         result.is_err(),

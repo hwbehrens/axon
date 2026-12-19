@@ -14,8 +14,8 @@ mod malformed_ipc;
 
 use common::axon_bin;
 
-const VALID_AGENT_ID: &str = "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const VALID_AGENT_ID_UPPER: &str = "ED25519.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const VALID_AGENT_ID: &str = "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const VALID_AGENT_ID_UPPER: &str = "PQ1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn run_command(cmd: &mut Command) -> Output {
     cmd.output().expect("failed to execute axon binary")
@@ -78,10 +78,10 @@ fn command_reply_ignores_unsolicited_event_lines() {
         root.path(),
         vec![
             json!({
-                "event": "pair_request",
+                "event": "peer_candidate",
                 "agent_id": VALID_AGENT_ID,
-                "pubkey": "Zm9v",
-                "addr": "127.0.0.1:7100"
+                "locators": ["127.0.0.1:7100"],
+                "source": "mdns"
             }),
             json!({
                 "ok": true,
@@ -103,7 +103,7 @@ fn command_reply_ignores_unsolicited_event_lines() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Uptime: 7s"));
-    assert!(!stdout.contains("pair_request"));
+    assert!(!stdout.contains("peer_candidate"));
 
     let command = server.join().expect("server thread");
     assert_eq!(command["cmd"], "status");
@@ -394,7 +394,7 @@ fn whoami_uses_ipc_while_identity_is_local() {
         root.path(),
         json!({
             "ok": true,
-            "agent_id": "ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "agent_id": "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
             "public_key": "Zm9v",
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_secs": 1
@@ -407,7 +407,7 @@ fn whoami_uses_ipc_while_identity_is_local() {
     assert!(whoami.status.success());
     assert!(
         String::from_utf8_lossy(&whoami.stdout)
-            .contains("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .contains("pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba")
     );
     let whoami_cmd = whoami_server.join().expect("server thread");
     assert_eq!(whoami_cmd["cmd"], "whoami");
@@ -448,7 +448,7 @@ fn identity_default_outputs_peer_uri_and_json_flag_expands_fields() {
         parsed["agent_id"]
             .as_str()
             .unwrap_or_default()
-            .starts_with("ed25519.")
+            .starts_with("pq1.")
     );
     assert!(parsed["public_key"].as_str().unwrap_or_default().len() > 10);
     assert!(parsed["addr"].as_str().is_some());

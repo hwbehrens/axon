@@ -75,18 +75,22 @@ fn encode_decode_full_roundtrip() {
 // §1 Identity — agent ID derivation
 // =========================================================================
 
-/// `spec/SPEC.md` identity: Agent ID = "ed25519." + first 16 bytes of SHA-256(public key),
-/// hex-encoded (40 chars total).
+/// `spec/SPEC.md` identity: Agent ID = "pq1." + full 256-bit SHA-256 of
+/// ML-DSA-65 public key encoded as 52 lowercase unpadded base32 chars (56 chars total).
 #[test]
-fn agent_id_is_40_chars_with_prefix() {
+fn agent_id_is_56_chars_with_pq1_prefix() {
     let paths = axon::config::AxonPaths::from_root(std::path::PathBuf::from(
         tempfile::tempdir().unwrap().path(),
     ));
     let identity = axon::identity::Identity::load_or_generate(&paths).unwrap();
     let id = identity.agent_id();
-    assert_eq!(id.len(), 40);
-    assert!(id.starts_with("ed25519."));
-    assert!(id[8..].chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(id.len(), 56);
+    assert!(id.starts_with("pq1."));
+    assert!(
+        id[4..]
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    );
 }
 
 /// `spec/SPEC.md` identity: agent ID is deterministic from the same keypair.
@@ -122,7 +126,7 @@ fn ipc_status_command_shape() {
 fn ipc_add_peer_command_shape() {
     let cmd: axon::ipc::IpcCommand = serde_json::from_value(json!({
         "cmd": "add_peer",
-        "agent_id": "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "agent_id": "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }))
     .unwrap();
     assert!(matches!(cmd, axon::ipc::IpcCommand::AddPeer { .. }));
@@ -133,14 +137,17 @@ fn ipc_add_peer_command_shape() {
 fn ipc_send_command_shape() {
     let cmd: axon::ipc::IpcCommand = serde_json::from_value(json!({
         "cmd": "send",
-        "to": "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "to": "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "kind": "request",
         "payload": {"question": "test?"}
     }))
     .unwrap();
     match cmd {
         axon::ipc::IpcCommand::Send { to, kind, .. } => {
-            assert_eq!(to, "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            assert_eq!(
+                to,
+                "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
             assert_eq!(kind, axon::ipc::IpcSendKind::Request);
         }
         _ => panic!("expected Send"),
@@ -153,8 +160,7 @@ fn ipc_peers_response_uses_agent_id_field() {
     let reply = axon::ipc::DaemonReply::Peers {
         ok: true,
         peers: vec![axon::ipc::PeerSummary {
-            agent_id: "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            agent_id: "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             trust: "enrolled",
             locators: vec!["127.0.0.1:7100".to_string()],
             status: "connected",
@@ -193,7 +199,6 @@ fn ipc_error_codes_match_spec_table() {
         "command_too_large",
         "peer_not_found",
         "peer_not_observed",
-        "peer_conflict",
         "self_send",
         "peer_unreachable",
         "timeout",
@@ -209,7 +214,6 @@ fn ipc_error_codes_match_spec_table() {
         axon::ipc::IpcErrorCode::CommandTooLarge,
         axon::ipc::IpcErrorCode::PeerNotFound,
         axon::ipc::IpcErrorCode::PeerNotObserved,
-        axon::ipc::IpcErrorCode::PeerConflict,
         axon::ipc::IpcErrorCode::SelfSend,
         axon::ipc::IpcErrorCode::PeerUnreachable,
         axon::ipc::IpcErrorCode::Timeout,
@@ -255,14 +259,12 @@ fn ipc_peer_candidate_shape() {
     let reply = axon::ipc::DaemonReply::PeerCandidateEvent {
         event: "peer_candidate",
         agent_id: agent_a().to_string(),
-        public_key: "Zm9v".to_string(),
         locators: vec!["127.0.0.1:7100".to_string()],
         source: "mdns",
     };
     let j: Value = serde_json::to_value(&reply).unwrap();
     assert_eq!(j["event"], "peer_candidate");
     assert_eq!(j["agent_id"], agent_a().to_string());
-    assert_eq!(j["public_key"], "Zm9v");
     assert_eq!(j["locators"][0], "127.0.0.1:7100");
 }
 

@@ -4,57 +4,29 @@ use std::path::PathBuf;
 use tempfile::tempdir;
 
 #[test]
-fn derive_agent_id_is_40_chars_with_prefix() {
+fn derive_agent_id_is_56_chars_with_pq1_prefix() {
     let mut seed = [7u8; 32];
-    let key = derive_public_key_from_seed(&seed).expect("derive pubkey");
+    let key = derive_mldsa65_public_key_from_seed(&seed).expect("derive pubkey");
     let id = derive_agent_id(&key);
-    assert_eq!(id.len(), 40);
-    assert!(id.starts_with("ed25519."));
-    assert!(id[8..].chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(id.len(), 56);
+    assert!(id.starts_with("pq1."));
+    assert!(
+        id[4..]
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    );
 
     seed[0] = 8;
-    let other = derive_public_key_from_seed(&seed).expect("derive other pubkey");
+    let other = derive_mldsa65_public_key_from_seed(&seed).expect("derive other pubkey");
     assert_ne!(id, derive_agent_id(&other));
 }
 
-/// Pins seed -> public key -> Agent ID to literal values computed outside
-/// this crate. RFC 8032 section 7.1 TEST 1 fixes the key pair; the Agent ID is
-/// `ed25519.` + hex(SHA-256(public key)[..16]). A drift here would silently
-/// rotate every Agent ID and invalidate every enrolled pin.
 #[test]
-fn derive_agent_id_matches_known_vector() {
-    fn hex(text: &str) -> [u8; 32] {
-        let mut bytes = [0u8; 32];
-        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
-        }
-        bytes
-    }
-    let seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-    let public_key = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
-
-    let derived_key = derive_public_key_from_seed(&seed).expect("derive RFC 8032 pubkey");
-
-    assert_eq!(derived_key, public_key);
-    assert_eq!(
-        derive_agent_id(&derived_key),
-        "ed25519.21fe31dfa154a261626bf854046fd227"
-    );
-    let advertised = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
-    assert_eq!(STANDARD.encode(public_key), advertised);
-    let agent_id = AgentId::from_pubkey_base64(advertised).expect("valid base64 public key");
-    assert_eq!(
-        agent_id.as_str(),
-        "ed25519.21fe31dfa154a261626bf854046fd227"
-    );
-}
-
-#[test]
-fn derive_agent_id_is_deterministic() {
-    let key = derive_public_key_from_seed(&[42u8; 32]).expect("derive pubkey");
-    let id1 = derive_agent_id(&key);
-    let id2 = derive_agent_id(&key);
-    assert_eq!(id1, id2);
+fn derive_agent_id_is_deterministic_from_seed() {
+    let key1 = derive_mldsa65_public_key_from_seed(&[42u8; 32]).expect("derive pubkey");
+    let key2 = derive_mldsa65_public_key_from_seed(&[42u8; 32]).expect("derive pubkey");
+    assert_eq!(key1, key2);
+    assert_eq!(derive_agent_id(&key1), derive_agent_id(&key2));
 }
 
 #[test]
@@ -103,19 +75,19 @@ fn existing_private_key_permissions_are_normalized() {
 }
 
 #[test]
-fn public_key_file_is_valid_base64() {
+fn public_key_file_is_valid_base64_mldsa65() {
     let dir = tempdir().expect("tempdir");
     let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
     let identity = Identity::load_or_generate(&paths).expect("generate");
 
     let pub_b64 = fs::read_to_string(&paths.identity_pub).expect("read pub");
     let decoded = STANDARD.decode(pub_b64.trim()).expect("decode");
-    assert_eq!(decoded.len(), 32);
-    assert_eq!(decoded, identity.public_key_bytes());
+    assert_eq!(decoded.len(), MLDSA65_PUBKEY_LEN);
+    assert_eq!(decoded.as_slice(), identity.public_key_bytes().as_slice());
 }
 
 #[test]
-fn cert_generation_produces_material() {
+fn cert_generation_matches_rfc9881_spki_and_rustls_signing_key() {
     let dir = tempdir().expect("tempdir");
     let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
     let identity = Identity::load_or_generate(&paths).expect("generate");
@@ -123,6 +95,41 @@ fn cert_generation_produces_material() {
 
     assert!(!cert.cert_der.is_empty());
     assert!(!cert.key_der.is_empty());
+
+    let extracted = extract_mldsa65_pubkey_from_cert_der(&cert.cert_der).expect("extract spki");
+    assert_eq!(&extracted, identity.public_key_bytes());
+
+    // Confirm our hand-encoded RFC 9881 SPKI matches rustls's aws-lc-rs
+    // SigningKey::public_key() byte-for-byte.
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der.as_slice()),
+    );
+    let signing_key =
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der).expect("load signing key");
+    let rustls_spki = signing_key.public_key().expect("spki");
+    assert_eq!(
+        rustls_spki.as_ref(),
+        encode_mldsa65_spki(identity.public_key_bytes()).as_slice()
+    );
+
+    // Verify the X.509v3 certificate's own ML-DSA-65 self-signature through
+    // rustls-webpki against itself as trust anchor.
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.cert_der.as_slice());
+    let ee = webpki::EndEntityCert::try_from(&cert_der).expect("parse self-signed cert");
+    let anchor = webpki::anchor_from_trusted_cert(&cert_der).expect("self trust anchor");
+    let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+        1_750_000_000,
+    ));
+    ee.verify_for_usage(
+        &[webpki::aws_lc_rs::ML_DSA_65],
+        &[anchor],
+        &[],
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    )
+    .expect("RFC 9881 ML-DSA-65 self-signature must verify cleanly");
 }
 
 #[test]
@@ -157,9 +164,6 @@ fn legacy_raw_key_is_rejected() {
 
 #[test]
 fn private_key_is_created_at_0600_before_any_bytes_exist() {
-    // A test that only inspects the final mode cannot catch the
-    // write-then-chmod window: the file must be restrictive from the moment
-    // it exists (mode applies at open(2)), while it is still empty.
     let dir = tempdir().expect("tempdir");
     let path = PathBuf::from(dir.path()).join("identity.key");
 
@@ -215,9 +219,6 @@ fn load_refuses_fifo_identity_key_without_blocking() {
         "mkfifo fixture"
     );
 
-    // Regression shape: an identity.key FIFO must be refused by the type
-    // check, never opened (an open with no writer would block forever). The
-    // timeout converts that hang into a test failure.
     let probe_paths = AxonPaths::from_root(PathBuf::from(dir.path()));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -293,43 +294,13 @@ fn identity_debug_redacts_private_seed() {
     paths.ensure_root_exists().expect("root");
     let seed = [0x42u8; 32];
     let seed_b64 = STANDARD.encode(seed);
-    let mldsa_seed = [0x53u8; 32];
-    let mldsa_seed_b64 = STANDARD.encode(mldsa_seed);
     fs::write(&paths.identity_key, &seed_b64).expect("write seed");
-    fs::write(&paths.pqc_identity_key, &mldsa_seed_b64).expect("write pqc seed");
 
     let identity = Identity::load_or_generate(&paths).expect("load");
     let debug = format!("{identity:?}");
-    assert!(debug.contains(identity.agent_id()));
-    assert!(debug.contains(identity.pq_agent_id()));
+    assert!(debug.contains(identity.agent_id().as_str()));
     assert!(
-        !debug.contains(&seed_b64)
-            && !debug.contains(&mldsa_seed_b64)
-            && !debug.contains("66, 66, 66")
-            && !debug.contains("83, 83, 83"),
+        !debug.contains(&seed_b64) && !debug.contains("66, 66, 66"),
         "Debug output must never leak private seed material: {debug}"
     );
-}
-
-#[test]
-fn hybrid_pqc_identity_persists_with_0600_key_and_deterministic_id() {
-    let dir = tempdir().expect("tempdir");
-    let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
-
-    let first = Identity::load_or_generate(&paths).expect("first load");
-    let second = Identity::load_or_generate(&paths).expect("second load");
-
-    assert!(first.pq_agent_id().starts_with("pq1."));
-    assert_eq!(first.pq_agent_id(), second.pq_agent_id());
-    assert_eq!(
-        first.hybrid_public_key_base64(),
-        second.hybrid_public_key_base64()
-    );
-    let mode = fs::metadata(&paths.pqc_identity_key)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let pub_b64 = fs::read_to_string(&paths.pqc_identity_pub).expect("read pqc pub");
-    assert_eq!(pub_b64, first.hybrid_public_key_base64());
 }

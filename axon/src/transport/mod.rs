@@ -1,6 +1,10 @@
 //! Physical QUIC/TLS transport, connection-slot ownership, and reconnects.
 //!
 //! # Load-bearing invariants
+//! - **Pure post-quantum mTLS (`axon/2`):** every QUIC connection strictly
+//!   negotiates `ML-KEM-768` (`0x0201`, FIPS 203) key exchange and `ML-DSA-65`
+//!   (`0x0905`, FIPS 204) mutual TLS 1.3 authentication backed by `aws-lc-rs`,
+//!   pinned against 256-bit `pq1.*` Agent IDs.
 //! - **Single slot & generation safety:** each peer has at most one active
 //!   QUIC slot in `ConnectionRegistry` with a monotonic [`ConnectionId`].
 //!   Stale attempt/teardown outcomes never clear a newer generation.
@@ -23,8 +27,6 @@ mod connection;
 mod connection_registry;
 mod dialer;
 mod epochs;
-mod hybrid_tls;
-mod pqc_kx;
 mod quic_transport;
 mod reconnect;
 mod tls;
@@ -48,15 +50,10 @@ pub struct DialPeer {
 
 #[derive(Debug, Clone)]
 pub struct PairRequest {
-    pub agent_id: String,
-    pub pubkey: String,
+    pub agent_id: AgentId,
     pub addr: Option<String>,
 }
 
 pub use connection::{SendError, default_error_response};
 pub use connection_registry::ConnectionId;
-pub use hybrid_tls::{
-    HYBRID_ED25519_MLDSA65_SCHEME, build_hybrid_certified_key, verify_hybrid_tls13_signature,
-};
 pub use quic_transport::{ConnectionManager, InboundReceiver, ResponseHandlerFn, TransportConfig};
-pub use tls::extract_ed25519_pubkey_from_cert_der;

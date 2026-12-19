@@ -1,19 +1,15 @@
 use std::net::IpAddr;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mdns_sd::ServiceInfo;
 
 use super::ResolvedRecord;
 use crate::discovery::{SERVICE_TYPE, parse_resolved_service};
-use crate::message::AgentId;
+use crate::message::{AgentId, MLDSA65_PUBKEY_LEN};
 
 fn advertisement(seed: u8, addresses: &str) -> (AgentId, ServiceInfo) {
-    let public_key = STANDARD.encode([seed; 32]);
-    let agent_id = AgentId::from_pubkey_base64(&public_key).expect("valid test key");
-    let properties = [
-        ("agent_id", agent_id.as_str()),
-        ("pubkey", public_key.as_str()),
-    ];
+    let agent_id =
+        AgentId::from_mldsa65_pubkey(&[seed; MLDSA65_PUBKEY_LEN]).expect("valid test key");
+    let properties = [("agent_id", agent_id.as_str())];
     let info = ServiceInfo::new(
         SERVICE_TYPE,
         "remote-agent",
@@ -43,7 +39,6 @@ fn resolved_service_adapter_matches_service_info() {
     assert_eq!(resolved.fullname(), info.fullname());
     assert_eq!(resolved.port(), 7100);
     assert_eq!(resolved.property("agent_id"), info.property("agent_id"));
-    assert_eq!(resolved.property("pubkey"), info.property("pubkey"));
     assert_eq!(resolved.property("missing"), None);
     assert_eq!(sorted_addresses(&resolved), sorted_addresses(&info));
     assert_eq!(resolved.addresses().len(), 4);
@@ -64,7 +59,7 @@ fn resolved_service_parses_to_the_same_observations() {
             .map(|o| {
                 (
                     o.id.clone(),
-                    o.identity.clone(),
+                    o.agent_id.clone(),
                     o.endpoint,
                     o.display_name.clone(),
                     o.source,
@@ -75,9 +70,5 @@ fn resolved_service_parses_to_the_same_observations() {
     // Loopback and unscoped link-local are filtered on both paths.
     assert_eq!(from_resolved.len(), 2);
     assert_eq!(view(&from_resolved), view(&from_info));
-    assert!(
-        from_resolved
-            .iter()
-            .all(|o| o.identity.agent_id() == &remote)
-    );
+    assert!(from_resolved.iter().all(|o| o.agent_id == remote));
 }

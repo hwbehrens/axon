@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::AxonPaths;
 use crate::identity::Identity;
 use crate::message::AgentId;
-use crate::peer_directory::{PeerDirectory, PeerIdentity, PeerLocator, PeerStore, SavePause};
+use crate::peer_directory::{PeerDirectory, PeerLocator, PeerStore, SavePause};
 use crate::peer_token;
 
 use super::{DaemonOptions, run_daemon_with_save_pause};
@@ -38,7 +38,7 @@ struct PausedDaemon {
 }
 
 impl PausedDaemon {
-    async fn spawn_with_seed(seed_peer: Option<(PeerIdentity, u16)>) -> Self {
+    async fn spawn_with_seed(seed_peer: Option<(AgentId, u16)>) -> Self {
         for _ in 0..3 {
             let root = tempfile::tempdir().expect("tempdir");
             let paths = AxonPaths::from_root(PathBuf::from(root.path()));
@@ -46,7 +46,7 @@ impl PausedDaemon {
             let identity = Identity::load_or_generate(&paths).expect("identity");
             if let Some((ref peer_id, peer_port)) = seed_peer {
                 let dir = PeerDirectory::load(
-                    AgentId::parse(identity.agent_id()).unwrap(),
+                    identity.agent_id().clone(),
                     PeerStore::new(paths.peers.clone()),
                 )
                 .await
@@ -67,7 +67,6 @@ impl PausedDaemon {
                 DaemonOptions {
                     port: Some(port),
                     disable_mdns: true,
-                    pqc_only: false,
                     axon_root: Some(paths.root.clone()),
                     cancel: Some(cancel.clone()),
                     max_inflight_sends: None,
@@ -201,7 +200,7 @@ fn fresh_peer_token() -> (String, String) {
     let dir = tempfile::tempdir().expect("peer tempdir");
     let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
     let id = Identity::load_or_generate(&paths).expect("peer identity");
-    let token = peer_token::encode(id.public_key_base64(), "127.0.0.1:7999").expect("token");
+    let token = peer_token::encode(id.agent_id(), "127.0.0.1:7999").expect("token");
     (id.agent_id().to_string(), token)
 }
 
@@ -210,12 +209,11 @@ async fn stalled_save_does_not_block_unrelated_status_or_request_reply() {
     // Start B first, then A with B seeded, then enroll A on B so A can send a
     // real QUIC request to B's handler while B's peer-store save is paused.
     let daemon_b = PausedDaemon::spawn_with_seed(None).await;
-    let peer_b_identity =
-        PeerIdentity::from_public_key(daemon_b.identity.public_key_base64()).unwrap();
+    let peer_b_identity = daemon_b.identity.agent_id().clone();
     let daemon_a = PausedDaemon::spawn_with_seed(Some((peer_b_identity, daemon_b.port))).await;
 
     let token_a = peer_token::encode(
-        daemon_a.identity.public_key_base64(),
+        daemon_a.identity.agent_id(),
         &format!("127.0.0.1:{}", daemon_a.port),
     )
     .unwrap();
@@ -445,8 +443,7 @@ async fn shutdown_completes_accepted_edit_before_releasing_daemon_lock() {
 async fn shutdown_completes_accepted_revocation_before_releasing_daemon_lock() {
     let daemon_b = PausedDaemon::spawn_with_seed(None).await;
     let peer_b_id = daemon_b.identity.agent_id().to_string();
-    let peer_b_identity =
-        PeerIdentity::from_public_key(daemon_b.identity.public_key_base64()).unwrap();
+    let peer_b_identity = daemon_b.identity.agent_id().clone();
     let daemon_a = PausedDaemon::spawn_with_seed(Some((peer_b_identity, daemon_b.port))).await;
     let lock_path = daemon_a.paths.daemon_lock.clone();
     let peers_path = daemon_a.paths.peers.clone();

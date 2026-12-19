@@ -56,7 +56,7 @@ fn whitespace_only_query_lists_everything() {
 #[test]
 fn pull_from_superseded_connection_is_discarded_not_cached() {
     let cache = ManifestCache::new();
-    let peer = AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let peer = AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
     let old_conn = ConnectionId::from_raw_for_test(1);
     let new_conn = ConnectionId::from_raw_for_test(2);
 

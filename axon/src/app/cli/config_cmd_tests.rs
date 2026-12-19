@@ -86,7 +86,6 @@ fn apply_set_refuses_to_persist_a_semantically_invalid_document() {
         name: Some("alice".to_string()),
         port: Some(0),
         advertise_addr: None,
-        crypto_policy: None,
     };
     let err = apply_set(&mut config, ConfigKey::Name, "bob").expect_err("invalid sibling key");
     assert!(err.to_string().contains("port 0"), "error: {err}");
@@ -98,25 +97,10 @@ fn render_list_text_only_includes_set_keys() {
         name: Some("alice".to_string()),
         port: None,
         advertise_addr: Some("host:7100".to_string()),
-        crypto_policy: Some(axon::config::CryptoPolicy::PqcOnly),
     };
 
     let rendered = render_list_text(&config);
     assert!(rendered.contains("name=alice"));
     assert!(rendered.contains("advertise_addr=host:7100"));
-    assert!(rendered.contains("crypto_policy=pqc_only"));
     assert!(!rendered.contains("port="));
-}
-
-#[test]
-fn crypto_policy_key_accepts_snake_and_kebab_spellings() {
-    let underscore = parse_config_args(&["config", "crypto_policy", "pqc_only"]).expect("snake");
-    assert_eq!(underscore.key, Some(ConfigKey::CryptoPolicy));
-    let hyphen = parse_config_args(&["config", "crypto-policy", "hybrid"]).expect("kebab");
-    assert_eq!(hyphen.key, Some(ConfigKey::CryptoPolicy));
-
-    let mut cfg = PersistedConfig::default();
-    apply_set(&mut cfg, ConfigKey::CryptoPolicy, "pqc_only").expect("set pqc_only");
-    assert_eq!(cfg.crypto_policy, Some(axon::config::CryptoPolicy::PqcOnly));
-    assert!(apply_set(&mut cfg, ConfigKey::CryptoPolicy, "classical").is_err());
 }

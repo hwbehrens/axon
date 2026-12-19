@@ -14,7 +14,10 @@ fn envelope_validation_edge_cases() {
         ref_id: None,
         payload: Envelope::raw_json(&json!({})),
         from: Some(
-            axon::message::AgentId::parse("ed25519.A1B2C3D4E5F6A7B8A1B2C3D4E5F6A7B8").unwrap(),
+            axon::message::AgentId::parse(
+                "PQ1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            )
+            .unwrap(),
         ),
         to: Some(agent_b()),
     };

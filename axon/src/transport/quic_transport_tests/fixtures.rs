@@ -6,7 +6,7 @@ use super::super::{ConnectionManager, ResponseHandlerFn, TransportConfig};
 use crate::config::AxonPaths;
 use crate::identity::Identity;
 use crate::message::AgentId;
-use crate::peer_directory::{PeerDirectory, PeerIdentity, PeerLocator, PeerStore};
+use crate::peer_directory::{PeerDirectory, PeerLocator, PeerStore};
 
 pub(super) struct TransportPair {
     pub(super) id_a: Identity,
@@ -34,22 +34,20 @@ pub(super) async fn make_transport_pair_with_options(
     let paths_b = AxonPaths::from_root(PathBuf::from(dir_b.path()));
     let id_b = Identity::load_or_generate(&paths_b).expect("identity b");
 
-    let agent_a = AgentId::parse(id_a.agent_id()).expect("agent a");
-    let agent_b = AgentId::parse(id_b.agent_id()).expect("agent b");
-    let identity_a = PeerIdentity::from_public_key(id_a.public_key_base64()).expect("peer a");
-    let identity_b = PeerIdentity::from_public_key(id_b.public_key_base64()).expect("peer b");
-    let directory_a = PeerDirectory::load(agent_a, PeerStore::new(paths_a.peers.clone()))
+    let agent_a = id_a.agent_id().clone();
+    let agent_b = id_b.agent_id().clone();
+    let directory_a = PeerDirectory::load(agent_a.clone(), PeerStore::new(paths_a.peers.clone()))
         .await
         .expect("directory a");
-    let directory_b = PeerDirectory::load(agent_b, PeerStore::new(paths_b.peers.clone()))
+    let directory_b = PeerDirectory::load(agent_b.clone(), PeerStore::new(paths_b.peers.clone()))
         .await
         .expect("directory b");
     directory_a
-        .enroll(identity_b.clone(), Vec::new())
+        .enroll(agent_b.clone(), Vec::new())
         .await
         .expect("enroll b");
     directory_b
-        .enroll(identity_a.clone(), Vec::new())
+        .enroll(agent_a.clone(), Vec::new())
         .await
         .expect("enroll a");
 
@@ -78,14 +76,14 @@ pub(super) async fn make_transport_pair_with_options(
     .expect("bind a");
     directory_a
         .enroll(
-            identity_b,
+            agent_b,
             vec![PeerLocator::Socket(transport_b.local_addr().unwrap())],
         )
         .await
         .expect("locate b");
     directory_b
         .enroll(
-            identity_a,
+            agent_a,
             vec![PeerLocator::Socket(transport_a.local_addr().unwrap())],
         )
         .await
@@ -129,14 +127,7 @@ pub(super) async fn make_transport_trio() -> TransportTrio {
         .iter()
         .map(|paths| Identity::load_or_generate(paths).expect("identity"))
         .collect();
-    let agents: Vec<AgentId> = ids
-        .iter()
-        .map(|id| AgentId::parse(id.agent_id()).expect("agent"))
-        .collect();
-    let identities: Vec<PeerIdentity> = ids
-        .iter()
-        .map(|id| PeerIdentity::from_public_key(id.public_key_base64()).expect("peer identity"))
-        .collect();
+    let agents: Vec<AgentId> = ids.iter().map(|id| id.agent_id().clone()).collect();
 
     let mut directories = Vec::new();
     for index in 0..3 {
@@ -172,7 +163,7 @@ pub(super) async fn make_transport_trio() -> TransportTrio {
     for peer in 1..3 {
         directories[0]
             .enroll(
-                identities[peer].clone(),
+                agents[peer].clone(),
                 vec![PeerLocator::Socket(local_addrs[peer])],
             )
             .await
@@ -181,10 +172,7 @@ pub(super) async fn make_transport_trio() -> TransportTrio {
     // B and C enroll A with live locators so inbound direction works too.
     for directory in directories.iter().skip(1) {
         directory
-            .enroll(
-                identities[0].clone(),
-                vec![PeerLocator::Socket(local_addrs[0])],
-            )
+            .enroll(agents[0].clone(), vec![PeerLocator::Socket(local_addrs[0])])
             .await
             .expect("enroll A");
     }

@@ -7,7 +7,8 @@ use crate::ipc::{DaemonReply, MAX_IPC_LINE_LENGTH, encode_reply_line};
 use crate::message::MAX_MESSAGE_SIZE;
 
 pub(super) fn agent(value: char) -> AgentId {
-    AgentId::parse(&format!("ed25519.{}", value.to_string().repeat(32))).expect("valid Agent ID")
+    AgentId::from_mldsa65_pubkey(&[value as u8; crate::message::MLDSA65_PUBKEY_LEN])
+        .expect("valid Agent ID")
 }
 
 pub(super) fn request() -> Arc<Envelope> {
