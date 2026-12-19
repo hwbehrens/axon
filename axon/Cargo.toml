@@ -21,6 +21,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = "0.17"
+ml-kem = { version = "0.3", features = ["zeroize"] }
 mdns-sd = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

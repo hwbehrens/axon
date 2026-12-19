@@ -21,6 +21,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use tokio::sync::Notify;
 
+use crate::config::CryptoPolicy;
 use crate::identity::Identity;
 use crate::message::{AgentId, Envelope};
 use crate::peer_directory::{DirectoryError, PeerDirectory, PeerIdentity};
@@ -51,6 +52,7 @@ pub struct TransportConfig {
     pub idle_timeout: Duration,
     pub response_handler: Option<ResponseHandlerFn>,
     pub inbound_read_timeout: Duration,
+    pub crypto_policy: CryptoPolicy,
 }
 
 impl Default for TransportConfig {
@@ -62,6 +64,7 @@ impl Default for TransportConfig {
             idle_timeout: Duration::from_secs(60),
             response_handler: None,
             inbound_read_timeout: Duration::from_secs(10),
+            crypto_policy: CryptoPolicy::Hybrid,
         }
     }
 }
@@ -135,6 +138,7 @@ pub struct ConnectionManager {
     cancel: CancellationToken,
     response_handler: Option<ResponseHandlerFn>,
     inbound_read_timeout: Duration,
+    crypto_policy: CryptoPolicy,
     tasks: TaskTracker,
     reconnect: ReconnectBook,
     directory: PeerDirectory,
@@ -175,6 +179,7 @@ impl ConnectionManager {
             directory.pinning_snapshot(),
             config.keepalive,
             config.idle_timeout,
+            config.crypto_policy,
         )?;
         let manager = Self {
             endpoint,
@@ -191,6 +196,7 @@ impl ConnectionManager {
             cancel: config.cancel,
             response_handler: config.response_handler,
             inbound_read_timeout: config.inbound_read_timeout,
+            crypto_policy: config.crypto_policy,
             tasks: TaskTracker::new(),
             reconnect: ReconnectBook::default(),
             directory,
@@ -240,6 +246,10 @@ impl ConnectionManager {
         self.endpoint
             .local_addr()
             .context("failed to get local address")
+    }
+
+    pub fn crypto_policy(&self) -> CryptoPolicy {
+        self.crypto_policy
     }
 
     // -----------------------------------------------------------------------

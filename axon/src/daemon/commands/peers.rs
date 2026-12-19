@@ -71,6 +71,7 @@ pub(in crate::daemon) async fn handle_status(
         peers_connected: ctx.transport.connected_count().await,
         messages_sent: ctx.counters.sent.load(Ordering::Relaxed),
         messages_received: ctx.counters.received.load(Ordering::Relaxed),
+        crypto_policy: Some(ctx.transport.crypto_policy().as_str()),
         req_id,
     }
 }

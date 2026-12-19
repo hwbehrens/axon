@@ -69,6 +69,10 @@ pub(crate) enum Commands {
         /// Disable mDNS discovery (use enrolled peers' configured locators only).
         #[arg(long)]
         disable_mdns: bool,
+        /// Enforce hybrid post-quantum cryptography exclusively, rejecting
+        /// classical-only key exchanges and peers.
+        #[arg(long)]
+        pqc_only: bool,
     },
     /// Send a request to another agent and wait for a response.
     Request {
@@ -155,11 +159,16 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     let resolve_paths = || AxonPaths::discover_with_override(state_root.as_deref());
 
     match command {
-        Commands::Daemon { port, disable_mdns } => {
+        Commands::Daemon {
+            port,
+            disable_mdns,
+            pqc_only,
+        } => {
             let paths = resolve_paths()?;
             run_daemon(DaemonOptions {
                 port,
                 disable_mdns,
+                pqc_only,
                 axon_root: Some(paths.root.clone()),
                 cancel: None,
                 max_inflight_sends: None,

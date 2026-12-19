@@ -1,12 +1,59 @@
 use std::env;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+
+/// Transport cryptographic transition policy.
+///
+/// - [`CryptoPolicy::Hybrid`] (default): prefers hybrid post-quantum key
+///   exchange (`X25519MLKEM768`) and hybrid PQC authentication while still
+///   allowing rolling upgrades from classical peers.
+/// - [`CryptoPolicy::PqcOnly`]: enforces post-quantum hybrid cryptography
+///   exclusively and rejects classical-only key exchanges or peers, enabling
+///   accelerated retirement of non-quantum methods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CryptoPolicy {
+    #[default]
+    Hybrid,
+    PqcOnly,
+}
+
+impl CryptoPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::PqcOnly => "pqc_only",
+        }
+    }
+}
+
+impl fmt::Display for CryptoPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CryptoPolicy {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "hybrid" => Ok(Self::Hybrid),
+            "pqc_only" | "pqc-only" => Ok(Self::PqcOnly),
+            other => {
+                anyhow::bail!("invalid crypto_policy '{other}'; expected 'hybrid' or 'pqc_only'")
+            }
+        }
+    }
+}
 
 /// Hard read cap on `config.yaml`. The schema holds only three short scalar
 /// keys (`name`, `port`, `advertise_addr`), so 64 KiB leaves ample headroom
@@ -126,6 +173,7 @@ pub struct Config {
     pub name: Option<String>,
     pub port: Option<u16>,
     pub advertise_addr: Option<String>,
+    pub crypto_policy: Option<CryptoPolicy>,
 }
 
 impl Config {
@@ -138,11 +186,20 @@ impl Config {
             name: persisted.name,
             port: persisted.port,
             advertise_addr: persisted.advertise_addr,
+            crypto_policy: persisted.crypto_policy,
         })
     }
 
     pub fn effective_port(&self, cli_override: Option<u16>) -> u16 {
         cli_override.or(self.port).unwrap_or(7100)
+    }
+
+    pub fn effective_crypto_policy(&self, cli_pqc_only: bool) -> CryptoPolicy {
+        if cli_pqc_only {
+            CryptoPolicy::PqcOnly
+        } else {
+            self.crypto_policy.unwrap_or(CryptoPolicy::Hybrid)
+        }
     }
 }
 
@@ -155,6 +212,8 @@ pub struct PersistedConfig {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto_policy: Option<CryptoPolicy>,
 }
 
 impl PersistedConfig {

@@ -94,10 +94,14 @@ fn format_peer_table(rows: &[[String; 5]], w: [usize; 5]) -> String {
 }
 
 pub fn render_status_human(reply: &StatusReply) -> String {
-    format!(
+    let mut out = format!(
         "Uptime: {}s\nPeers Connected: {}\nMessages Sent: {}\nMessages Received: {}",
         reply.uptime_secs, reply.peers_connected, reply.messages_sent, reply.messages_received
-    )
+    );
+    if let Some(policy) = &reply.crypto_policy {
+        out.push_str(&format!("\nCrypto Policy: {policy}"));
+    }
+    out
 }
 
 pub fn render_whoami_human(reply: &WhoamiReply) -> String {
