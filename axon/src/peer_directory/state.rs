@@ -11,25 +11,22 @@ use super::{ObservationId, PeerIdentity, PeerLocator, PeerTrust, PeerView, Pinni
 #[derive(Debug, Clone, Default)]
 pub(super) struct DirectoryState {
     pub(super) enrolled: BTreeMap<AgentId, EnrolledPeer>,
-    pub(super) candidates: BTreeMap<AgentId, CandidatePeer>,
-    pub(super) observation_index: HashMap<ObservationId, AgentId>,
+    /// Sole source of truth for all live observations (enrolled peers and
+    /// untrusted candidates alike). A candidate is any `AgentId` with at least
+    /// one live observation that is not in `enrolled` — eliminating parallel
+    /// indexes so ghost observations and empty candidates are unrepresentable.
+    pub(super) observations: BTreeMap<ObservationId, LiveObservation>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct EnrolledPeer {
     pub(super) identity: PeerIdentity,
     pub(super) locators: BTreeSet<PeerLocator>,
-    pub(super) observations: BTreeMap<ObservationId, LiveObservation>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct CandidatePeer {
-    pub(super) identity: PeerIdentity,
-    pub(super) observations: BTreeMap<ObservationId, LiveObservation>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveObservation {
+    pub(super) identity: PeerIdentity,
     pub(super) endpoint: Option<SocketAddr>,
     pub(super) display_name: Option<Box<str>>,
     pub(super) observed_at: Instant,
@@ -39,105 +36,67 @@ pub(super) struct LiveObservation {
 impl DirectoryState {
     // Identity-conflict checks live at the PeerIdentity constructor: every
     // construction path derives the Agent ID from the public key, so two
-    // identities sharing an Agent ID necessarily share a key. A runtime
-    // comparison here would be provably constant-false.
+    // identities sharing an Agent ID necessarily share a key.
 
     pub(super) fn recompute_conflicts(&mut self) {
         let mut owners = HashMap::<SocketAddr, BTreeSet<AgentId>>::new();
-        for (agent_id, peer) in &self.enrolled {
-            for endpoint in peer.observations.values().filter_map(|item| item.endpoint) {
-                owners.entry(endpoint).or_default().insert(agent_id.clone());
+        for observation in self.observations.values() {
+            if let Some(endpoint) = observation.endpoint {
+                owners
+                    .entry(endpoint)
+                    .or_default()
+                    .insert(observation.identity.agent_id().clone());
             }
         }
-        for (agent_id, peer) in &self.candidates {
-            for endpoint in peer.observations.values().filter_map(|item| item.endpoint) {
-                owners.entry(endpoint).or_default().insert(agent_id.clone());
-            }
-        }
-        for peer in self.enrolled.values_mut() {
-            for observation in peer.observations.values_mut() {
-                observation.conflicted = observation
-                    .endpoint
-                    .is_some_and(|endpoint| owners.get(&endpoint).is_some_and(|set| set.len() > 1));
-            }
-        }
-        for peer in self.candidates.values_mut() {
-            for observation in peer.observations.values_mut() {
-                observation.conflicted = observation
-                    .endpoint
-                    .is_some_and(|endpoint| owners.get(&endpoint).is_some_and(|set| set.len() > 1));
-            }
+        for observation in self.observations.values_mut() {
+            observation.conflicted = observation
+                .endpoint
+                .is_some_and(|endpoint| owners.get(&endpoint).is_some_and(|set| set.len() > 1));
         }
     }
 
-    pub(super) fn remove_observation(&mut self, id: &ObservationId) -> Option<AgentId> {
-        let agent_id = self.observation_index.remove(id)?;
-        if let Some(peer) = self.enrolled.get_mut(&agent_id) {
-            peer.observations.remove(id);
-        }
-        if let Some(peer) = self.candidates.get_mut(&agent_id) {
-            peer.observations.remove(id);
-            if peer.observations.is_empty() {
-                self.candidates.remove(&agent_id);
-            }
-        }
-        Some(agent_id)
+    pub(super) fn has_observations_for(&self, agent_id: &AgentId) -> bool {
+        self.observations
+            .values()
+            .any(|observation| observation.identity.agent_id() == agent_id)
     }
 
-    pub(super) fn observation(&self, id: &ObservationId) -> Option<&LiveObservation> {
-        let agent_id = self.observation_index.get(id)?;
-        self.enrolled
-            .get(agent_id)
-            .and_then(|peer| peer.observations.get(id))
-            .or_else(|| {
-                self.candidates
-                    .get(agent_id)
-                    .and_then(|peer| peer.observations.get(id))
+    pub(super) fn observation_count_for(&self, agent_id: &AgentId) -> usize {
+        self.observations
+            .values()
+            .filter(|observation| observation.identity.agent_id() == agent_id)
+            .count()
+    }
+
+    pub(super) fn candidate_count(&self) -> usize {
+        self.observations
+            .values()
+            .map(|observation| observation.identity.agent_id())
+            .filter(|agent_id| !self.enrolled.contains_key(*agent_id))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub(super) fn candidate_identity(&self, agent_id: &AgentId) -> Option<PeerIdentity> {
+        if self.enrolled.contains_key(agent_id) {
+            return None;
+        }
+        self.observations
+            .values()
+            .find(|observation| observation.identity.agent_id() == agent_id)
+            .map(|observation| observation.identity.clone())
+    }
+
+    pub(super) fn live_endpoints_for(&self, agent_id: &AgentId) -> Vec<SocketAddr> {
+        self.observations
+            .values()
+            .filter(|observation| {
+                observation.identity.agent_id() == agent_id && !observation.conflicted
             })
-    }
-
-    /// Structural consistency: every `observation_index` entry must resolve
-    /// to a live observation in an enrolled or candidate record, and every
-    /// recorded observation must be indexed.
-    ///
-    /// Ghost entries (index without record) are invisible to
-    /// `expire_observations` — `observation()` no longer resolves them — so
-    /// nothing else ever removes them. Pinned by the Hegel invariants and
-    /// the revocation-interleaving tests (DEC-022).
-    #[cfg(test)]
-    pub(super) fn assert_no_ghost_observations(&self) {
-        for (id, agent_id) in &self.observation_index {
-            let resolves = self
-                .enrolled
-                .get(agent_id)
-                .is_some_and(|peer| peer.observations.contains_key(id))
-                || self
-                    .candidates
-                    .get(agent_id)
-                    .is_some_and(|peer| peer.observations.contains_key(id));
-            assert!(
-                resolves,
-                "ghost observation {id} owned by {agent_id} has no live record"
-            );
-        }
-        for (agent_id, peer) in &self.enrolled {
-            for id in peer.observations.keys() {
-                assert_eq!(
-                    self.observation_index.get(id),
-                    Some(agent_id),
-                    "enrolled observation {id} lost its index entry"
-                );
-            }
-        }
-        for (agent_id, peer) in &self.candidates {
-            for id in peer.observations.keys() {
-                assert_eq!(
-                    self.observation_index.get(id),
-                    Some(agent_id),
-                    "candidate observation {id} lost its index entry"
-                );
-            }
-        }
+            .filter_map(|observation| observation.endpoint)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     pub(super) fn stored_peers(&self) -> Vec<StoredPeer> {
@@ -166,35 +125,63 @@ impl DirectoryState {
     }
 
     pub(super) fn candidate_view(&self, agent_id: &AgentId) -> Option<PeerView> {
-        self.candidates.get(agent_id).map(candidate_to_view)
+        if self.enrolled.contains_key(agent_id) {
+            return None;
+        }
+        let matching: Vec<&LiveObservation> = self
+            .observations
+            .values()
+            .filter(|observation| observation.identity.agent_id() == agent_id)
+            .collect();
+        let identity = matching.first()?.identity.clone();
+        Some(candidate_to_view(identity, &matching))
     }
 
     pub(super) fn views(&self) -> Vec<PeerView> {
-        let enrolled = self.enrolled.values().map(|peer| PeerView {
-            identity: peer.identity.clone(),
-            trust: PeerTrust::Enrolled,
-            configured_locators: peer.locators.iter().cloned().collect(),
-            observed_endpoints: live_endpoints(&peer.observations),
-            display_name: latest_display_name(&peer.observations),
+        let mut by_agent: BTreeMap<&AgentId, Vec<&LiveObservation>> = BTreeMap::new();
+        for observation in self.observations.values() {
+            by_agent
+                .entry(observation.identity.agent_id())
+                .or_default()
+                .push(observation);
+        }
+
+        let enrolled = self.enrolled.values().map(|peer| {
+            let obs = by_agent
+                .get(peer.identity.agent_id())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            PeerView {
+                identity: peer.identity.clone(),
+                trust: PeerTrust::Enrolled,
+                configured_locators: peer.locators.iter().cloned().collect(),
+                observed_endpoints: live_endpoints(obs),
+                display_name: latest_display_name(obs),
+            }
         });
-        let candidates = self.candidates.values().map(candidate_to_view);
+
+        let candidates = by_agent
+            .iter()
+            .filter(|(agent_id, _)| !self.enrolled.contains_key(**agent_id))
+            .map(|(_, obs)| candidate_to_view(obs[0].identity.clone(), obs));
+
         enrolled.chain(candidates).collect()
     }
 }
 
-fn candidate_to_view(peer: &CandidatePeer) -> PeerView {
+fn candidate_to_view(identity: PeerIdentity, observations: &[&LiveObservation]) -> PeerView {
     PeerView {
-        identity: peer.identity.clone(),
+        identity,
         trust: PeerTrust::Candidate,
         configured_locators: Vec::new(),
-        observed_endpoints: live_endpoints(&peer.observations),
-        display_name: latest_display_name(&peer.observations),
+        observed_endpoints: live_endpoints(observations),
+        display_name: latest_display_name(observations),
     }
 }
 
-fn live_endpoints(observations: &BTreeMap<ObservationId, LiveObservation>) -> Vec<SocketAddr> {
+fn live_endpoints(observations: &[&LiveObservation]) -> Vec<SocketAddr> {
     observations
-        .values()
+        .iter()
         .filter(|observation| !observation.conflicted)
         .filter_map(|observation| observation.endpoint)
         .collect::<BTreeSet<_>>()
@@ -202,11 +189,9 @@ fn live_endpoints(observations: &BTreeMap<ObservationId, LiveObservation>) -> Ve
         .collect()
 }
 
-fn latest_display_name(
-    observations: &BTreeMap<ObservationId, LiveObservation>,
-) -> Option<Box<str>> {
+fn latest_display_name(observations: &[&LiveObservation]) -> Option<Box<str>> {
     observations
-        .values()
+        .iter()
         .filter_map(|observation| {
             observation
                 .display_name

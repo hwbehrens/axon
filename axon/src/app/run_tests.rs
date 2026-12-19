@@ -141,3 +141,24 @@ fn notify_payload_respects_literal_and_json_modes() {
     let err = parse_notify_payload("{bad", true).expect_err("invalid json fails");
     assert!(err.to_string().contains("invalid JSON"));
 }
+
+#[test]
+fn build_log_filter_honors_rust_log_directives_and_cli_verbosity() {
+    use tracing::level_filters::LevelFilter;
+
+    let default = build_log_filter(0, false, None);
+    assert_eq!(default.default_level(), Some(LevelFilter::INFO));
+    assert!(default.would_enable("mdns_sd", &tracing::Level::WARN));
+    assert!(!default.would_enable("mdns_sd", &tracing::Level::INFO));
+
+    let quiet = build_log_filter(0, true, None);
+    assert_eq!(quiet.default_level(), Some(LevelFilter::WARN));
+
+    let custom = build_log_filter(0, false, Some("error,axon=debug"));
+    assert_eq!(custom.default_level(), Some(LevelFilter::ERROR));
+    assert!(custom.would_enable("axon::daemon", &tracing::Level::DEBUG));
+    assert!(!custom.would_enable("axon::daemon", &tracing::Level::TRACE));
+
+    let fallback = build_log_filter(1, false, Some("not===valid"));
+    assert_eq!(fallback.default_level(), Some(LevelFilter::DEBUG));
+}

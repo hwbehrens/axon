@@ -6,15 +6,15 @@ use tempfile::tempdir;
 #[test]
 fn derive_agent_id_is_40_chars_with_prefix() {
     let mut seed = [7u8; 32];
-    let key = SigningKey::from_bytes(&seed);
-    let id = derive_agent_id(&key.verifying_key());
+    let key = derive_public_key_from_seed(&seed).expect("derive pubkey");
+    let id = derive_agent_id(&key);
     assert_eq!(id.len(), 40);
     assert!(id.starts_with("ed25519."));
     assert!(id[8..].chars().all(|c| c.is_ascii_hexdigit()));
 
     seed[0] = 8;
-    let other = SigningKey::from_bytes(&seed);
-    assert_ne!(id, derive_agent_id(&other.verifying_key()));
+    let other = derive_public_key_from_seed(&seed).expect("derive other pubkey");
+    assert_ne!(id, derive_agent_id(&other));
 }
 
 /// Pins seed -> public key -> Agent ID to literal values computed outside
@@ -33,11 +33,11 @@ fn derive_agent_id_matches_known_vector() {
     let seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
     let public_key = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
 
-    let verifying_key = SigningKey::from_bytes(&seed).verifying_key();
+    let derived_key = derive_public_key_from_seed(&seed).expect("derive RFC 8032 pubkey");
 
-    assert_eq!(verifying_key.to_bytes(), public_key);
+    assert_eq!(derived_key, public_key);
     assert_eq!(
-        derive_agent_id(&verifying_key),
+        derive_agent_id(&derived_key),
         "ed25519.21fe31dfa154a261626bf854046fd227"
     );
     let advertised = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
@@ -51,9 +51,9 @@ fn derive_agent_id_matches_known_vector() {
 
 #[test]
 fn derive_agent_id_is_deterministic() {
-    let key = SigningKey::from_bytes(&[42u8; 32]);
-    let id1 = derive_agent_id(&key.verifying_key());
-    let id2 = derive_agent_id(&key.verifying_key());
+    let key = derive_public_key_from_seed(&[42u8; 32]).expect("derive pubkey");
+    let id1 = derive_agent_id(&key);
+    let id2 = derive_agent_id(&key);
     assert_eq!(id1, id2);
 }
 
@@ -111,7 +111,7 @@ fn public_key_file_is_valid_base64() {
     let pub_b64 = fs::read_to_string(&paths.identity_pub).expect("read pub");
     let decoded = STANDARD.decode(pub_b64.trim()).expect("decode");
     assert_eq!(decoded.len(), 32);
-    assert_eq!(decoded, identity.verifying_key().to_bytes());
+    assert_eq!(decoded, identity.public_key_bytes());
 }
 
 #[test]
@@ -283,5 +283,23 @@ fn inspect_identity_key_rejects_symlinks_and_oversized_files() {
     assert_eq!(
         inspect_identity_key(&dir.path().join("missing.key")).expect("inspect missing"),
         IdentityKeyStatus::Missing
+    );
+}
+
+#[test]
+fn identity_debug_redacts_private_seed() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
+    paths.ensure_root_exists().expect("root");
+    let seed = [0x42u8; 32];
+    let seed_b64 = STANDARD.encode(seed);
+    fs::write(&paths.identity_key, &seed_b64).expect("write seed");
+
+    let identity = Identity::load_or_generate(&paths).expect("load");
+    let debug = format!("{identity:?}");
+    assert!(debug.contains(identity.agent_id()));
+    assert!(
+        !debug.contains(&seed_b64) && !debug.contains("66, 66, 66"),
+        "Debug output must never leak private seed material: {debug}"
     );
 }

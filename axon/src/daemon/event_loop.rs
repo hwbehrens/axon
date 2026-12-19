@@ -51,7 +51,7 @@ pub(super) struct EventLoopChannels {
     pub(super) inbound_rx: InboundReceiver,
     pub(super) pair_request_rx: broadcast::Receiver<PairRequest>,
     pub(super) disconnect_rx: broadcast::Receiver<u64>,
-    pub(super) discovery_rx: mpsc::Receiver<DiscoveryEvent>,
+    pub(super) discovery_rx: Option<mpsc::Receiver<DiscoveryEvent>>,
     pub(super) peer_edit_tx: mpsc::Sender<PeerEditJob>,
     pub(super) peer_edit_done_rx: mpsc::Receiver<u64>,
 }
@@ -400,7 +400,6 @@ pub(super) async fn run(inputs: EventLoopInputs, tasks: &mut JoinSet<Result<()>>
     stale_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reconnect_interval = tokio::time::interval(Duration::from_secs(1));
     reconnect_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut discovery_open = true;
     let mut candidate_broadcast = CandidateBroadcast::default();
     let mut scheduler = Scheduler::new(ctx.clone(), budgets, channels.peer_edit_tx);
 
@@ -434,8 +433,10 @@ pub(super) async fn run(inputs: EventLoopInputs, tasks: &mut JoinSet<Result<()>>
                     break;
                 }
             }
-            event = channels.discovery_rx.recv(), if discovery_open => {
-                discovery_open = handle_discovery_recv(&ctx, event, &mut candidate_broadcast).await;
+            event = recv_optional(&mut channels.discovery_rx), if channels.discovery_rx.is_some() => {
+                if !handle_discovery_recv(&ctx, event, &mut candidate_broadcast).await {
+                    channels.discovery_rx = None;
+                }
             }
             disconnected = channels.disconnect_rx.recv() => {
                 if !handle_disconnect_recv(&ctx, &mut scheduler, disconnected).await {
@@ -501,6 +502,13 @@ async fn handle_pair_request_recv(
             true
         }
         Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
+async fn recv_optional<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx.as_mut() {
+        Some(channel) => channel.recv().await,
+        None => std::future::pending().await,
     }
 }
 

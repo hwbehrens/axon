@@ -130,12 +130,18 @@ pub struct RequestBroker {
     state: Arc<Mutex<BrokerState>>,
 }
 
+/// Active IPC handler lease coupled with its optional published capability
+/// manifest. Bundling both into one struct makes `(no handler, live manifest)`
+/// unrepresentable: dropping or replacing the lease always drops the manifest.
+#[derive(Debug)]
+struct HandlerLease {
+    client_id: u64,
+    manifest: Option<Arc<Manifest>>,
+}
+
 #[derive(Debug, Default)]
 struct BrokerState {
-    handler: Option<u64>,
-    /// Capability manifest published by the handler at `serve` time. Answered
-    /// directly for inbound `describe` requests and cleared with the lease.
-    manifest: Option<Arc<Manifest>>,
+    handler: Option<HandlerLease>,
     pending: HashMap<RequestKey, PendingRequest>,
     completed: CompletedCache,
 }
@@ -300,14 +306,16 @@ impl RequestBroker {
         manifest: Option<Manifest>,
     ) -> Result<(), BrokerError> {
         let mut state = self.state.lock().await;
-        match state.handler {
+        match &mut state.handler {
             None => {
-                state.handler = Some(client_id);
-                state.manifest = manifest.map(Arc::new);
+                state.handler = Some(HandlerLease {
+                    client_id,
+                    manifest: manifest.map(Arc::new),
+                });
                 Ok(())
             }
-            Some(owner) if owner == client_id => {
-                state.manifest = manifest.map(Arc::new);
+            Some(lease) if lease.client_id == client_id => {
+                lease.manifest = manifest.map(Arc::new);
                 Ok(())
             }
             Some(_) => Err(BrokerError::HandlerBusy),
@@ -325,13 +333,16 @@ impl RequestBroker {
             ));
         };
         if request.kind == MessageKind::Describe {
-            let manifest = state.manifest.clone();
+            let manifest = state
+                .handler
+                .as_ref()
+                .and_then(|lease| lease.manifest.clone());
             return BeginRequest::Respond(self.describe_response(manifest.as_deref(), &request));
         }
         if let Some(replay) = state.completed.replay(&key) {
             return BeginRequest::Respond(replay);
         }
-        let Some(client_id) = state.handler else {
+        let Some(client_id) = state.handler.as_ref().map(|lease| lease.client_id) else {
             return BeginRequest::Respond(self.error_response(
                 &request,
                 "unhandled",
@@ -440,7 +451,11 @@ impl RequestBroker {
         peer: Option<AgentId>,
     ) -> Result<(), BrokerError> {
         let mut state = self.state.lock().await;
-        if state.handler != Some(client_id) {
+        if state
+            .handler
+            .as_ref()
+            .is_none_or(|lease| lease.client_id != client_id)
+        {
             return Err(BrokerError::NotHandler);
         }
         if !kind.is_response() || !payload.is_object() {
@@ -486,11 +501,14 @@ impl RequestBroker {
 
     pub async fn disconnect(&self, client_id: u64) {
         let mut state = self.state.lock().await;
-        if state.handler != Some(client_id) {
+        if state
+            .handler
+            .as_ref()
+            .is_none_or(|lease| lease.client_id != client_id)
+        {
             return;
         }
         state.handler = None;
-        state.manifest = None;
         state.complete_disconnected_pending(&self.local_agent_id, |pending| {
             pending.owner == client_id
         });
@@ -500,11 +518,12 @@ impl RequestBroker {
     /// longer connected (used to recover after lagged disconnect notifications).
     pub async fn reconcile_clients(&self, live_clients: &HashSet<u64>) {
         let mut state = self.state.lock().await;
-        if let Some(holder) = state.handler
-            && !live_clients.contains(&holder)
+        if state
+            .handler
+            .as_ref()
+            .is_some_and(|lease| !live_clients.contains(&lease.client_id))
         {
             state.handler = None;
-            state.manifest = None;
         }
         state.complete_disconnected_pending(&self.local_agent_id, |pending| {
             !live_clients.contains(&pending.owner)

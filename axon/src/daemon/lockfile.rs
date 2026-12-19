@@ -1,7 +1,6 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -300,14 +299,11 @@ fn reject_non_regular_lock_path(path: &Path) -> Result<()> {
 /// Attempt a non-blocking exclusive `flock(2)` on `file`. Returns
 /// `ErrorKind::WouldBlock` when another process holds the lock.
 pub fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
-    // SAFETY: flock(2) operates only on the descriptor owned by `file`;
-    // LOCK_NB keeps it non-blocking. The kernel releases the lock when the
-    // descriptor closes, so a crashed daemon cannot strand it.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(());
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(std::io::Error::from(ErrorKind::WouldBlock)),
+        Err(TryLockError::Error(err)) => Err(err),
     }
-    Err(std::io::Error::last_os_error())
 }
 
 /// True when `path` currently resolves (without following symlinks) to the

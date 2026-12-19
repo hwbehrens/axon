@@ -26,22 +26,29 @@ fn cert_pubkey_extraction_matches_identity() {
     );
 }
 
+fn make_verifier_state(
+    expected_pubkeys: PinningSnapshotHandle,
+    pair_request_tx: broadcast::Sender<PairRequest>,
+) -> PeerVerifierState {
+    PeerVerifierState {
+        expected_pubkeys,
+        pair_request_tx,
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+    }
+}
+
 fn make_test_verifier() -> PeerCertVerifier {
     let (pair_request_tx, _) = broadcast::channel(8);
     PeerCertVerifier {
-        expected_pubkeys: pin_map([]),
-        pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+        state: make_verifier_state(pin_map([]), pair_request_tx),
     }
 }
 
 fn make_test_client_verifier() -> PeerClientCertVerifier {
     let (pair_request_tx, _) = broadcast::channel(8);
     PeerClientCertVerifier {
-        expected_pubkeys: pin_map([]),
+        state: make_verifier_state(pin_map([]), pair_request_tx),
         roots: vec![],
-        pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     }
 }
 
@@ -178,9 +185,7 @@ fn server_verifier_accepts_known_peer() {
     )]);
 
     let verifier = PeerCertVerifier {
-        expected_pubkeys: pubkey_map,
-        pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+        state: make_verifier_state(pubkey_map, broadcast::channel(8).0),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
     let agent_id_string = identity.agent_id().to_string();
@@ -214,9 +219,7 @@ fn server_verifier_accepts_uppercase_expected_agent_id() {
     )]);
 
     let verifier = PeerCertVerifier {
-        expected_pubkeys: pubkey_map,
-        pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+        state: make_verifier_state(pubkey_map, broadcast::channel(8).0),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
     let server_name = ServerName::try_from(uppercase_id.as_str()).unwrap();
@@ -245,9 +248,7 @@ fn server_verifier_rejects_pubkey_mismatch() {
     let pubkey_map = pin_map([(identity.agent_id().to_string(), STANDARD.encode([99u8; 32]))]);
 
     let verifier = PeerCertVerifier {
-        expected_pubkeys: pubkey_map,
-        pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+        state: make_verifier_state(pubkey_map, broadcast::channel(8).0),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
     let agent_id_string = identity.agent_id().to_string();
@@ -295,10 +296,8 @@ fn client_verifier_accepts_uppercase_pinning_snapshot_key() {
     )]);
 
     let verifier = PeerClientCertVerifier {
-        expected_pubkeys: pubkey_map,
+        state: make_verifier_state(pubkey_map, broadcast::channel(8).0),
         roots: vec![],
-        pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
 
@@ -332,9 +331,7 @@ fn unknown_peer_pair_request_is_rate_limited() {
 
     let (pair_request_tx, mut pair_request_rx) = broadcast::channel(8);
     let verifier = PeerCertVerifier {
-        expected_pubkeys: pin_map([]),
-        pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+        state: make_verifier_state(pin_map([]), pair_request_tx),
     };
 
     let _ = verifier.verify_server_cert(
@@ -370,9 +367,7 @@ fn unknown_peer_pair_request_emits_none_addr() {
 
     let (pair_request_tx, mut pair_request_rx) = broadcast::channel(8);
     let verifier = PeerCertVerifier {
-        expected_pubkeys: pin_map([]),
-        pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+        state: make_verifier_state(pin_map([]), pair_request_tx),
     };
 
     let _ = verifier.verify_server_cert(
@@ -386,4 +381,25 @@ fn unknown_peer_pair_request_emits_none_addr() {
     let first = pair_request_rx.try_recv().expect("first pair_request");
     assert_eq!(first.agent_id, agent_id_string);
     assert_eq!(first.addr, None);
+}
+
+#[test]
+fn cert_pubkey_extraction_rejects_noncanonical_ed25519_spki() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
+    let identity = Identity::load_or_generate(&paths).expect("identity");
+    let cert = identity.make_quic_certificate().expect("cert");
+
+    // Flip the BIT STRING unused-bits byte (byte 11 of ED25519_SPKI_PREFIX)
+    // from 0x00 to 0x01 in-place inside the DER certificate and verify strict
+    // RFC 8410 SPKI validation rejects it.
+    let mut mutated = cert.cert_der.clone();
+    let spki_pos = mutated
+        .windows(ED25519_SPKI_PREFIX.len())
+        .position(|w| w == ED25519_SPKI_PREFIX)
+        .expect("locate Ed25519 SPKI prefix in cert DER");
+    mutated[spki_pos + ED25519_SPKI_PREFIX.len() - 1] = 0x01;
+    let err = extract_ed25519_pubkey_from_cert_der(&mutated)
+        .expect_err("non-zero BIT STRING unused bits must be rejected");
+    assert!(err.to_string().contains("Ed25519"), "err={err}");
 }

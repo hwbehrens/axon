@@ -9,6 +9,8 @@
 //! accepted edit and revocation teardown finishes before releasing the daemon
 //! lock.
 
+use std::time::Duration;
+
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -42,20 +44,49 @@ pub(in crate::daemon) struct PeerEditJob {
     pub(in crate::daemon) edit: PeerEdit,
 }
 
+/// Join handle for the single bounded FIFO peer-edit worker.
+///
+/// Consumed by [`Self::drain`] during daemon shutdown once the event loop has
+/// dropped the job sender, ensuring accepted peer edits and revocation
+/// teardowns complete before releasing `daemon.pid`.
+pub(in crate::daemon) struct PeerEditWorker {
+    handle: JoinHandle<()>,
+}
+
+impl PeerEditWorker {
+    pub(in crate::daemon) async fn drain(mut self, timeout: Duration) -> Option<anyhow::Error> {
+        match tokio::time::timeout(timeout, &mut self.handle).await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => {
+                warn!(error = %err, "peer-edit worker panicked during shutdown");
+                Some(anyhow::anyhow!("peer-edit worker panicked: {err}"))
+            }
+            Err(_) => {
+                warn!("timed out draining in-flight peer edits during shutdown; aborting worker");
+                self.handle.abort();
+                let _ = self.handle.await;
+                Some(anyhow::anyhow!(
+                    "timed out draining in-flight peer edits during shutdown"
+                ))
+            }
+        }
+    }
+}
+
 /// Spawn the single bounded FIFO peer-edit worker.
 ///
-/// Returns `(job_tx, done_rx, worker_handle)`:
+/// Returns `(job_tx, done_rx, worker)`:
 /// - Submit edits to `job_tx` via `try_send`.
 /// - `done_rx` yields the `client_id` as each edit finishes so the event loop
 ///   can release any dependent pipelined commands queued for that client.
-/// - Drop `job_tx` during shutdown and await `worker_handle` to drain every
-///   accepted edit (and revocation teardown) before releasing `daemon.pid`.
+/// - Drop `job_tx` (when the event loop exits) and call `worker.drain(timeout)`
+///   before releasing `daemon.pid`.
 pub(in crate::daemon) fn spawn_peer_edit_worker(
     ctx: DaemonContext,
 ) -> (
     mpsc::Sender<PeerEditJob>,
     mpsc::Receiver<u64>,
-    JoinHandle<()>,
+    PeerEditWorker,
 ) {
     let (job_tx, mut job_rx) = mpsc::channel::<PeerEditJob>(MAX_QUEUED_PEER_EDITS);
     // At most MAX_QUEUED_PEER_EDITS edits can be in flight, so a completion
@@ -74,7 +105,7 @@ pub(in crate::daemon) fn spawn_peer_edit_worker(
             let _ = done_tx.send(job.client_id).await;
         }
     });
-    (job_tx, done_rx, handle)
+    (job_tx, done_rx, PeerEditWorker { handle })
 }
 
 async fn execute_edit(ctx: &DaemonContext, edit: PeerEdit) -> DaemonReply {

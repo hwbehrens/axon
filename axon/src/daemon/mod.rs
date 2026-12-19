@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use commands::enrollment::spawn_peer_edit_worker;
+use commands::enrollment::{PeerEditWorker, spawn_peer_edit_worker};
 use commands::{Counters, DaemonContext};
 use event_loop::{EventLoopBudgets, EventLoopChannels, EventLoopInputs};
 use handler_lifecycle::make_response_handler;
@@ -85,7 +85,7 @@ pub(crate) async fn run_daemon_with_save_pause(
 
 struct ShutdownState {
     cancel: CancellationToken,
-    peer_edit_worker: tokio::task::JoinHandle<()>,
+    peer_edit_worker: PeerEditWorker,
     directory: PeerDirectory,
     transport: ConnectionManager,
     send_tasks: JoinSet<()>,
@@ -252,18 +252,21 @@ fn spawn_background_tasks(
     identity: &Identity,
     bound_port: u16,
     cancel: CancellationToken,
-) -> (mpsc::Receiver<DiscoveryEvent>, JoinSet<Result<()>>) {
-    let (discovery_tx, discovery_rx) = mpsc::channel(256);
+) -> (Option<mpsc::Receiver<DiscoveryEvent>>, JoinSet<Result<()>>) {
     let mut tasks = JoinSet::new();
     tasks.spawn(wait_for_shutdown_signal(cancel.clone()));
-    if !opts.disable_mdns {
+    let discovery_rx = if opts.disable_mdns {
+        None
+    } else {
+        let (discovery_tx, discovery_rx) = mpsc::channel(256);
         let advertisement = MdnsAdvertisement {
             agent_id: local_agent_id.clone(),
             pubkey: identity.public_key_base64().to_string(),
             port: bound_port,
         };
         tasks.spawn(run_mdns_discovery(advertisement, discovery_tx, cancel));
-    }
+        Some(discovery_rx)
+    };
     (discovery_rx, tasks)
 }
 
@@ -271,7 +274,10 @@ async fn shutdown_daemon(mut state: ShutdownState) -> Result<()> {
     info!("shutting down AXON daemon");
     state.cancel.cancel();
 
-    let edit_drain_error = drain_peer_edit_worker(&mut state.peer_edit_worker).await;
+    let edit_drain_error = state
+        .peer_edit_worker
+        .drain(PEER_EDIT_SHUTDOWN_TIMEOUT)
+        .await;
     let saves_drained = state
         .directory
         .wait_pending_saves(Duration::from_secs(1))
@@ -297,24 +303,6 @@ async fn shutdown_daemon(mut state: ShutdownState) -> Result<()> {
     }
     info!("shutdown complete");
     Ok(())
-}
-
-async fn drain_peer_edit_worker(worker: &mut tokio::task::JoinHandle<()>) -> Option<anyhow::Error> {
-    match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut *worker).await {
-        Ok(Ok(())) => None,
-        Ok(Err(err)) => {
-            warn!(error = %err, "peer-edit worker panicked during shutdown");
-            Some(anyhow::anyhow!("peer-edit worker panicked: {err}"))
-        }
-        Err(_) => {
-            warn!("timed out draining in-flight peer edits during shutdown; aborting worker");
-            worker.abort();
-            let _ = worker.await;
-            Some(anyhow::anyhow!(
-                "timed out draining in-flight peer edits during shutdown"
-            ))
-        }
-    }
 }
 
 async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>, timeout: Duration) {

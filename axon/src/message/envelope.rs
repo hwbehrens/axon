@@ -1,12 +1,12 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ring::digest::{SHA256, digest as sha256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// AXON message kind — determines stream mapping.
@@ -126,12 +126,13 @@ impl AgentId {
                 pubkey.len()
             );
         }
-        let digest = Sha256::digest(pubkey);
-        let hex: String = digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok(Self(format!("{}{hex}", Self::PREFIX)))
+        let digest = sha256(&SHA256, pubkey);
+        let mut out = String::with_capacity(Self::PREFIX.len() + Self::HEX_LENGTH);
+        out.push_str(Self::PREFIX);
+        for byte in &digest.as_ref()[..16] {
+            let _ = write!(out, "{byte:02x}");
+        }
+        Ok(Self(out))
     }
 
     pub fn from_pubkey_base64(pubkey: &str) -> Result<Self> {

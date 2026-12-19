@@ -44,7 +44,7 @@ AXON is purpose-built for agents talking to agents. It's structured, authenticat
 Agent ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON Daemon ←→ [Unix Socket IPC] ←→ Agent
 ```
 
-Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.88 MiB RSS with `--disable-mdns`, 7.03 MiB RSS with mDNS enabled, ~0.0% idle CPU, 6.94 MiB binary; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
+Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 4.77 MiB RSS with `--disable-mdns`, 5.70 MiB RSS with mDNS enabled, ~0.0% idle CPU, 4.47 MiB binary; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
 
 - **Identity** — Ed25519 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `ed25519.` plus the first 16 bytes of SHA-256(public key), lowercase hex-encoded. Self-signed X.509 cert for QUIC/TLS 1.3.
 - **Discovery** — Bonjour/mDNS finds LAN candidates; candidates remain untrusted until explicitly enrolled.

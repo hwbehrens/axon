@@ -351,18 +351,6 @@ impl DirectoryMachine {
         }
     }
 
-    /// No ghost observations: every `observation_index` entry resolves to a
-    /// live observation in an enrolled or candidate record, and every
-    /// recorded observation is indexed. Ghost entries are invisible to
-    /// expiry and would leak forever — this is the invariant that would
-    /// have caught round-seven's revocation race (DEC-022).
-    #[invariant(always_run)]
-    fn observation_index_stays_ghost_free(&self, _tc: TestCase) {
-        self.rt
-            .block_on(self.directory.state.read())
-            .assert_no_ghost_observations();
-    }
-
     /// Every structural bound holds after every rule: enrolled and
     /// candidate counts, per-peer observation counts, and per-peer locator
     /// counts. Capacity rejection (not silent overflow) is what keeps these
@@ -384,23 +372,23 @@ impl DirectoryMachine {
             "enrolled-peer bound exceeded"
         );
         assert!(
-            state.candidates.len() <= MAX_CANDIDATE_PEERS,
+            state.candidate_count() <= MAX_CANDIDATE_PEERS,
             "candidate bound exceeded"
         );
         for peer in state.enrolled.values() {
-            assert!(
-                peer.observations.len() <= MAX_OBSERVATIONS_PER_PEER,
-                "enrolled observation bound exceeded"
-            );
             assert!(
                 peer.locators.len() <= MAX_LOCATORS_PER_PEER,
                 "enrolled locator bound exceeded"
             );
         }
-        for peer in state.candidates.values() {
+        let mut counts = BTreeMap::<&AgentId, usize>::new();
+        for obs in state.observations.values() {
+            *counts.entry(obs.identity.agent_id()).or_default() += 1;
+        }
+        for count in counts.values() {
             assert!(
-                peer.observations.len() <= MAX_OBSERVATIONS_PER_PEER,
-                "candidate observation bound exceeded"
+                *count <= MAX_OBSERVATIONS_PER_PEER,
+                "per-peer observation bound exceeded"
             );
         }
     }

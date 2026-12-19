@@ -6,7 +6,9 @@ use anyhow::{Context, Result, anyhow};
 use clap::CommandFactory;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use axon::config::{AxonPaths, Config};
 use axon::daemon::{DaemonOptions, run_daemon};
@@ -430,7 +432,7 @@ fn generate_docs(out_dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn init_tracing(verbose: u8, quiet: bool) {
+fn build_log_filter(verbose: u8, quiet: bool, rust_log: Option<&str>) -> Targets {
     let level = if quiet {
         "warn"
     } else {
@@ -441,12 +443,23 @@ pub(crate) fn init_tracing(verbose: u8, quiet: bool) {
         }
     };
     let default = format!("{level},mdns_sd=warn");
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
+    rust_log
+        .and_then(|spec| spec.parse().ok())
+        .unwrap_or_else(|| default.parse().expect("valid default log filter"))
+}
+
+pub(crate) fn init_tracing(verbose: u8, quiet: bool) {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let filter = build_log_filter(verbose, quiet, rust_log.as_deref());
     // Logs go to stderr so stdout stays reserved for command output; otherwise
     // `-v` interleaves log lines with `--json` on machine-readable commands.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::io::stderr),
+        )
         .try_init();
 }
 

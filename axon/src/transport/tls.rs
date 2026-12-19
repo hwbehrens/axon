@@ -12,8 +12,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use tokio::sync::broadcast;
 use tracing::debug;
-use x509_parser::oid_registry::OID_SIG_ED25519;
-use x509_parser::prelude::*;
+use webpki::{EndEntityCert, Error as WebpkiError};
 
 use crate::identity::QuicCertificate;
 use crate::message::{AgentId, Envelope};
@@ -50,15 +49,17 @@ pub(crate) fn build_endpoint(
     let cert_chain = vec![CertificateDer::from(cert.cert_der.clone())];
 
     let (pair_request_tx, _) = broadcast::channel(512);
-    let pair_request_seen = Arc::new(Mutex::new(PairRequestLimiter::default()));
+    let verifier_state = PeerVerifierState {
+        expected_pubkeys,
+        pair_request_tx: pair_request_tx.clone(),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
+    };
 
     let subject_dn = extract_subject_dn_from_cert_der(&cert.cert_der)
         .context("failed to extract certificate subject for mTLS")?;
     let mtls_verifier = PeerClientCertVerifier {
-        expected_pubkeys: expected_pubkeys.clone(),
-        roots: vec![DistinguishedName::from(subject_dn)],
-        pair_request_tx: pair_request_tx.clone(),
-        pair_request_seen: pair_request_seen.clone(),
+        state: verifier_state.clone(),
+        roots: vec![subject_dn],
     };
 
     // Construct each PrivatePkcs8KeyDer right when consumed by rustls so
@@ -83,14 +84,7 @@ pub(crate) fn build_endpoint(
     let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)
         .with_context(|| format!("failed to bind QUIC endpoint on {bind_addr}"))?;
 
-    let client_config = build_client_config(
-        cert_chain,
-        cert,
-        expected_pubkeys,
-        pair_request_tx.clone(),
-        pair_request_seen,
-        transport_config,
-    )?;
+    let client_config = build_client_config(cert_chain, cert, verifier_state, transport_config)?;
     endpoint.set_default_client_config(client_config);
 
     let (inbound_tx, _) = broadcast::channel(512);
@@ -111,21 +105,16 @@ fn build_transport_config(
     Arc::new(config)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_client_config(
     cert_chain: Vec<CertificateDer<'static>>,
     cert: &QuicCertificate,
-    expected_pubkeys: PinningSnapshotHandle,
-    pair_request_tx: broadcast::Sender<PairRequest>,
-    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
+    verifier_state: PeerVerifierState,
     transport_config: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig> {
     let mut rustls_client = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PeerCertVerifier {
-            expected_pubkeys,
-            pair_request_tx,
-            pair_request_seen,
+            state: verifier_state,
         }))
         .with_client_auth_cert(
             cert_chain,
@@ -146,19 +135,59 @@ fn build_client_config(
 // TLS verifiers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct PeerCertVerifier {
+#[derive(Debug, Clone)]
+struct PeerVerifierState {
     expected_pubkeys: PinningSnapshotHandle,
     pair_request_tx: broadcast::Sender<PairRequest>,
     pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
 }
 
+impl PeerVerifierState {
+    fn check_enrolled_pin(
+        &self,
+        role: &str,
+        agent_id: &str,
+        cert_pubkey_b64: &str,
+    ) -> std::result::Result<(), rustls::Error> {
+        // Release the pinning snapshot read lock immediately after lookup so
+        // rate-limiting and broadcast never block enrollment/revocation writes.
+        let expected_pubkey = {
+            let expected = self.expected_pubkeys.read().map_err(|_| {
+                rustls::Error::General("expected peer table lock poisoned".to_string())
+            })?;
+            expected.get(agent_id).cloned()
+        };
+        if let Some(expected_pubkey_b64) = expected_pubkey {
+            if cert_pubkey_b64 != expected_pubkey_b64 {
+                return Err(rustls::Error::General(format!(
+                    "{role} cert public key mismatch against enrolled pin"
+                )));
+            }
+            Ok(())
+        } else {
+            maybe_emit_pair_request(
+                &self.pair_request_tx,
+                &self.pair_request_seen,
+                agent_id,
+                cert_pubkey_b64,
+            );
+            Err(rustls::Error::General(format!(
+                "rejecting unknown {role} peer {agent_id}: no enrolled public key. \
+                 Inspect candidates and run `axon connect <agent_id-or-token>` before retrying."
+            )))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PeerCertVerifier {
+    state: PeerVerifierState,
+}
+
 #[derive(Debug)]
 struct PeerClientCertVerifier {
-    expected_pubkeys: PinningSnapshotHandle,
+    state: PeerVerifierState,
     roots: Vec<DistinguishedName>,
-    pair_request_tx: broadcast::Sender<PairRequest>,
-    pair_request_seen: Arc<Mutex<PairRequestLimiter>>,
 }
 
 const PAIR_REQUEST_LOG_WINDOW: Duration = Duration::from_secs(30);
@@ -277,32 +306,8 @@ impl ServerCertVerifier for PeerCertVerifier {
             ));
         }
 
-        // Release the pinning snapshot read lock immediately after lookup so
-        // rate-limiting and broadcast never block enrollment/revocation writes.
-        let expected_pubkey = {
-            let expected = self.expected_pubkeys.read().map_err(|_| {
-                rustls::Error::General("expected peer table lock poisoned".to_string())
-            })?;
-            expected.get(&expected_agent_id).cloned()
-        };
-        if let Some(expected_pubkey_b64) = expected_pubkey {
-            if cert_key_b64 != expected_pubkey_b64 {
-                return Err(rustls::Error::General(
-                    "server cert public key mismatch against enrolled pin".to_string(),
-                ));
-            }
-        } else {
-            maybe_emit_pair_request(
-                &self.pair_request_tx,
-                &self.pair_request_seen,
-                &expected_agent_id,
-                &cert_key_b64,
-            );
-            return Err(rustls::Error::General(format!(
-                "rejecting unknown server peer {expected_agent_id}: no enrolled public key. \
-                 Inspect candidates and run `axon connect <agent_id-or-token>` before retrying."
-            )));
-        }
+        self.state
+            .check_enrolled_pin("server", &expected_agent_id, &cert_key_b64)?;
 
         Ok(ServerCertVerified::assertion())
     }
@@ -352,31 +357,8 @@ impl ClientCertVerifier for PeerClientCertVerifier {
         let cert_pubkey_b64 = STANDARD.encode(cert_key);
         let agent_id = derive_agent_id_from_pubkey_bytes(&cert_key);
 
-        // Release the pinning snapshot read lock before emitting hints.
-        let expected_pubkey = {
-            let expected = self.expected_pubkeys.read().map_err(|_| {
-                rustls::Error::General("expected peer table lock poisoned".to_string())
-            })?;
-            expected.get(&agent_id).cloned()
-        };
-        if let Some(expected_pubkey_b64) = expected_pubkey {
-            if cert_pubkey_b64 != expected_pubkey_b64 {
-                return Err(rustls::Error::General(
-                    "client cert public key does not match enrolled pin".to_string(),
-                ));
-            }
-        } else {
-            maybe_emit_pair_request(
-                &self.pair_request_tx,
-                &self.pair_request_seen,
-                &agent_id,
-                &cert_pubkey_b64,
-            );
-            return Err(rustls::Error::General(format!(
-                "rejecting unknown client peer {agent_id}: no enrolled public key. \
-                 Inspect candidates and run `axon connect <agent_id-or-token>` before retrying."
-            )));
-        }
+        self.state
+            .check_enrolled_pin("client", &agent_id, &cert_pubkey_b64)?;
 
         Ok(ClientCertVerified::assertion())
     }
@@ -408,54 +390,45 @@ impl ClientCertVerifier for PeerClientCertVerifier {
 // Certificate helpers
 // ---------------------------------------------------------------------------
 
+/// Canonical RFC 8410 §4 DER prefix for an Ed25519 `SubjectPublicKeyInfo`:
+/// OID `1.3.101.112` (id-Ed25519), absent algorithm parameters, 0 unused bits,
+/// and a 32-byte raw public key (`12 + 32 = 44` bytes total).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, // SEQUENCE (42 bytes)
+    0x30, 0x05, // SEQUENCE (5 bytes) AlgorithmIdentifier (no parameters)
+    0x06, 0x03, 0x2b, 0x65, 0x70, // OID 1.3.101.112 (id-Ed25519)
+    0x03, 0x21, 0x00, // BIT STRING (33 bytes: 0 unused bits + 32-byte key)
+];
+
 pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<[u8; 32]> {
-    let (remaining, cert) = parse_x509_certificate(cert_der)
-        .map_err(|err| anyhow!("failed to parse certificate DER: {err}"))?;
-    if !remaining.is_empty() {
-        return Err(anyhow!(
-            "certificate DER contains {} unexpected trailing byte(s)",
-            remaining.len()
-        ));
-    }
+    let der = CertificateDer::from(cert_der);
+    let cert = EndEntityCert::try_from(&der).map_err(|err| match err {
+        WebpkiError::TrailingData(_) => {
+            anyhow!("certificate DER contains unexpected trailing bytes")
+        }
+        other => anyhow!("failed to parse certificate DER: {other:?}"),
+    })?;
 
-    let spki = cert.public_key();
-    if spki.algorithm.algorithm != OID_SIG_ED25519 {
+    let spki = cert.subject_public_key_info();
+    let spki_bytes = spki.as_ref();
+    if spki_bytes.len() != ED25519_SPKI_PREFIX.len() + 32
+        || !spki_bytes.starts_with(&ED25519_SPKI_PREFIX)
+    {
         return Err(anyhow!(
-            "unsupported certificate public-key algorithm {}; expected Ed25519 ({OID_SIG_ED25519})",
-            spki.algorithm.algorithm
-        ));
-    }
-    // RFC 8410 §3: Ed25519 AlgorithmIdentifier parameters MUST be absent,
-    // and the BIT STRING must contain zero unused trailing bits.
-    if spki.algorithm.parameters.is_some() {
-        return Err(anyhow!(
-            "Ed25519 certificate SPKI must not carry algorithm parameters"
-        ));
-    }
-    if spki.subject_public_key.unused_bits != 0 {
-        return Err(anyhow!(
-            "Ed25519 certificate SPKI BIT STRING has {} unused bits; expected 0",
-            spki.subject_public_key.unused_bits
-        ));
-    }
-
-    let key = spki.subject_public_key.data.as_ref();
-    if key.len() != 32 {
-        return Err(anyhow!(
-            "unexpected public key length {}; expected 32 bytes Ed25519",
-            key.len()
+            "unsupported or non-canonical certificate SPKI; expected RFC 8410 Ed25519 (OID 1.3.101.112, absent parameters, 0 unused bits, 32-byte key)"
         ));
     }
 
     let mut out = [0u8; 32];
-    out.copy_from_slice(key);
+    out.copy_from_slice(&spki_bytes[ED25519_SPKI_PREFIX.len()..]);
     Ok(out)
 }
 
-fn extract_subject_dn_from_cert_der(cert_der: &[u8]) -> Result<Vec<u8>> {
-    let (_remaining, cert) = parse_x509_certificate(cert_der)
-        .map_err(|err| anyhow!("failed to parse certificate DER: {err}"))?;
-    Ok(cert.tbs_certificate.subject.as_raw().to_vec())
+fn extract_subject_dn_from_cert_der(cert_der: &[u8]) -> Result<DistinguishedName> {
+    let der = CertificateDer::from(cert_der);
+    let cert = EndEntityCert::try_from(&der)
+        .map_err(|err| anyhow!("failed to parse certificate DER: {err:?}"))?;
+    Ok(DistinguishedName::in_sequence(cert.subject()))
 }
 
 pub(crate) fn derive_agent_id_from_pubkey_bytes(pubkey: &[u8]) -> String {

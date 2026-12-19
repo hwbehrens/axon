@@ -2,14 +2,17 @@ use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use proptest::prelude::*;
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest as sha256};
 
 use super::*;
 
 /// Deterministic 32-byte public key material for a seed so that every
 /// reference to the same seed yields the same (Agent ID, public key) pair.
 pub(super) fn key_for_seed(seed: u64) -> [u8; 32] {
-    Sha256::digest(seed.to_be_bytes()).into()
+    sha256(&SHA256, &seed.to_be_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 produces 32 bytes")
 }
 
 pub(super) fn prop_identity(seed: u64) -> PeerIdentity {

@@ -345,13 +345,16 @@ async fn refresh_at_observation_capacity_still_updates_liveness() {
     );
 
     let state = directory.state.read().await;
-    let peer = state.enrolled.get(&agent_id).expect("enrolled");
-    assert_eq!(peer.observations.len(), MAX_OBSERVATIONS_PER_PEER);
-    let refreshed = peer
+    assert!(state.enrolled.contains_key(&agent_id));
+    assert_eq!(
+        state.observation_count_for(&agent_id),
+        MAX_OBSERVATIONS_PER_PEER
+    );
+    let refreshed = state
         .observations
         .get(&ObservationId::new("mdns:cap:0").expect("id"))
         .expect("refreshed observation stays live");
-    let other = peer
+    let other = state
         .observations
         .get(&ObservationId::new("mdns:cap:1").expect("id"))
         .expect("sibling observation");
@@ -400,11 +403,12 @@ async fn candidate_refresh_at_observation_capacity_still_updates_liveness() {
     );
 
     let state = directory.state.read().await;
-    let candidate = state
-        .candidates
-        .get(identity(42).agent_id())
-        .expect("candidate");
-    assert_eq!(candidate.observations.len(), MAX_OBSERVATIONS_PER_PEER);
+    let candidate_id = identity(42).agent_id().clone();
+    assert!(state.candidate_identity(&candidate_id).is_some());
+    assert_eq!(
+        state.observation_count_for(&candidate_id),
+        MAX_OBSERVATIONS_PER_PEER
+    );
 }
 
 #[test]
