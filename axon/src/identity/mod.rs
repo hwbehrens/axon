@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use zeroize::Zeroizing;
 
 use crate::config::AxonPaths;
 use crate::message::AgentId;
@@ -19,11 +20,11 @@ pub struct Identity {
 }
 
 // Deliberately not `Debug`: `key_der` holds the PKCS#8 private key and must
-// never be formatted into a log line or panic message.
+// never be formatted into a log line or panic message. Wiped on drop.
 #[derive(Clone)]
 pub struct QuicCertificate {
     pub cert_der: Vec<u8>,
-    pub key_der: Vec<u8>,
+    pub key_der: Zeroizing<Vec<u8>>,
 }
 
 impl Identity {
@@ -33,8 +34,8 @@ impl Identity {
         let signing_key = match load_existing_signing_key(&paths.identity_key)? {
             Some(key) => key,
             None => {
-                let mut seed = [0u8; 32];
-                getrandom::fill(&mut seed)
+                let mut seed = Zeroizing::new([0u8; 32]);
+                getrandom::fill(&mut *seed)
                     .map_err(|err| anyhow!("failed to gather randomness: {err}"))?;
                 let key = SigningKey::from_bytes(&seed);
                 write_seed_as_base64(&paths.identity_key, &seed)?;
@@ -44,12 +45,7 @@ impl Identity {
 
         let verifying = signing_key.verifying_key();
         let pubkey_b64 = STANDARD.encode(verifying.to_bytes());
-        fs::write(&paths.identity_pub, &pubkey_b64).with_context(|| {
-            format!(
-                "failed to write public key: {}",
-                paths.identity_pub.display()
-            )
-        })?;
+        sync_public_key_file(&paths.identity_pub, &pubkey_b64)?;
 
         let agent_id = derive_agent_id(&verifying);
 
@@ -73,12 +69,14 @@ impl Identity {
     }
 
     pub fn make_quic_certificate(&self) -> Result<QuicCertificate> {
-        let seed = self.signing_key.to_bytes();
+        let seed = Zeroizing::new(self.signing_key.to_bytes());
         let public_key = self.signing_key.verifying_key().to_bytes();
-        let pkcs8 = ed25519_pkcs8_v2(&seed, &public_key);
+        let pkcs8 = Zeroizing::new(ed25519_pkcs8_v2(&seed, &public_key));
 
+        // Borrow `pkcs8` directly so no unzeroized heap copy of the private
+        // key DER is allocated for rcgen.
         let private_key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.clone()),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_slice()),
         );
         let key_pair = KeyPair::from_der_and_sign_algo(&private_key_der, &PKCS_ED25519)
             .context("failed to build rcgen key pair")?;
@@ -94,9 +92,11 @@ impl Identity {
             .self_signed(&key_pair)
             .context("failed to build self-signed certificate")?;
         let cert_der = cert.der().to_vec();
-        let key_der = pkcs8;
 
-        Ok(QuicCertificate { cert_der, key_der })
+        Ok(QuicCertificate {
+            cert_der,
+            key_der: pkcs8,
+        })
     }
 }
 
@@ -106,33 +106,104 @@ impl Identity {
 /// file before any decoding happens.
 const MAX_IDENTITY_KEY_BYTES: usize = 4096;
 
-/// Load the existing signing key, or `None` when `identity.key` is absent
-/// (first run, which generates and persists a new key).
+/// Read-only inspection outcome for `identity.key` shared by `axon doctor`.
 ///
-/// The path itself is inspected with `symlink_metadata`, so symlinks, FIFOs,
-/// devices, and directories are refused rather than followed or opened (an
-/// `open` on a FIFO with no writer would block startup forever). The encoded
-/// key is read through a bounded `take`, so oversized input is rejected
-/// before base64 decoding allocates anything proportional to it.
-fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+/// Enforces the exact same symlink/FIFO/size-bound/UTF-8/seed-length
+/// validation and zeroization as daemon startup without mutating disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityKeyStatus {
+    Missing,
+    Valid,
+    Invalid(String),
+}
+
+/// Inspect `identity.key` with full daemon-parity hardening (refusing
+/// symlinks, FIFOs, devices, and oversized files before reading; wiping key
+/// bytes in memory on drop).
+pub fn inspect_identity_key(path: &Path) -> Result<IdentityKeyStatus> {
+    let file = match open_regular_key_file(path)? {
+        KeyFileOpen::Missing => return Ok(IdentityKeyStatus::Missing),
+        KeyFileOpen::NonRegular => {
+            return Ok(IdentityKeyStatus::Invalid(format!(
+                "identity.key is not a regular file: {}",
+                path.display()
+            )));
+        }
+        KeyFileOpen::Opened(file) => file,
+    };
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_IDENTITY_KEY_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if raw.len() > MAX_IDENTITY_KEY_BYTES {
+        return Ok(IdentityKeyStatus::Invalid(format!(
+            "identity.key exceeds the {MAX_IDENTITY_KEY_BYTES}-byte maximum"
+        )));
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return Ok(IdentityKeyStatus::Invalid(
+            "identity.key is non-UTF-8; expected base64 text".to_string(),
+        ));
+    };
+    match decode_seed_from_base64_text(text, path) {
+        Ok(_seed) => Ok(IdentityKeyStatus::Valid),
+        Err(err) => Ok(IdentityKeyStatus::Invalid(err.to_string())),
+    }
+}
+
+enum KeyFileOpen {
+    Missing,
+    NonRegular,
+    Opened(File),
+}
+
+/// Open an existing `identity.key` without symlink/FIFO TOCTOU races using
+/// `O_NOFOLLOW | O_NONBLOCK` and post-open `fstat` verification.
+fn open_regular_key_file(path: &Path) -> Result<KeyFileOpen> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => return Ok(KeyFileOpen::NonRegular),
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(KeyFileOpen::Missing),
         Err(err) => {
             return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
         }
-    };
-    if !meta.file_type().is_file() {
-        anyhow::bail!(
-            "refusing to load non-regular identity.key file: {}. \
-             Remove identity.key and identity.pub from this root to re-initialize identity.",
-            path.display()
-        );
     }
-    enforce_private_key_permissions(path)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(KeyFileOpen::Missing),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(KeyFileOpen::NonRegular),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Ok(KeyFileOpen::NonRegular);
+    }
+    Ok(KeyFileOpen::Opened(file))
+}
 
-    let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut raw = Vec::new();
+fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
+    let file = match open_regular_key_file(path)? {
+        KeyFileOpen::Missing => return Ok(None),
+        KeyFileOpen::NonRegular => {
+            anyhow::bail!(
+                "refusing to load non-regular identity.key file: {}. \
+                 Remove identity.key and identity.pub from this root to re-initialize identity.",
+                path.display()
+            );
+        }
+        KeyFileOpen::Opened(file) => file,
+    };
+    // fchmod on the verified open descriptor: immune to symlink swap TOCTOU.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to set key permissions: {}", path.display()))?;
+
+    let mut raw = Zeroizing::new(Vec::new());
     file.take(MAX_IDENTITY_KEY_BYTES as u64 + 1)
         .read_to_end(&mut raw)
         .with_context(|| format!("failed to read {}", path.display()))?;
@@ -156,27 +227,68 @@ fn load_existing_signing_key(path: &Path) -> Result<Option<SigningKey>> {
     Ok(Some(SigningKey::from_bytes(&seed)))
 }
 
-fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<[u8; 32]> {
-    let bytes = STANDARD.decode(text.trim()).map_err(|err| {
+/// Ensure `identity.pub` holds `pubkey_b64` without following symlinks or
+/// blocking on FIFOs. Skips disk writes when already up to date.
+fn sync_public_key_file(path: &Path, pubkey_b64: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            anyhow::bail!(
+                "refusing to use non-regular identity.pub: {}",
+                path.display()
+            );
+        }
+        Ok(_) => {
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                && file.metadata().is_ok_and(|m| m.file_type().is_file())
+            {
+                let mut existing = String::new();
+                if file.take(256).read_to_string(&mut existing).is_ok() && existing == pubkey_b64 {
+                    return Ok(());
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("failed to write public key: {}", path.display()))?;
+    file.write_all(pubkey_b64.as_bytes())
+        .with_context(|| format!("failed to write public key: {}", path.display()))?;
+    Ok(())
+}
+
+fn decode_seed_from_base64_text(text: &str, path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(STANDARD.decode(text.trim()).map_err(|err| {
         anyhow!(
             "invalid identity.key contents at {}: expected base64 text containing a 32-byte seed ({err}). \
              Remove identity.key and identity.pub from this root to re-initialize identity.",
             path.display()
         )
-    })?;
-    let seed: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+    })?);
+    let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         anyhow!(
             "invalid identity.key length at {}: expected 32 decoded bytes, got {}. \
              Remove identity.key and identity.pub from this root to re-initialize identity.",
             path.display(),
-            v.len()
+            bytes.len()
         )
     })?;
-    Ok(seed)
+    Ok(Zeroizing::new(seed))
 }
 
 fn write_seed_as_base64(path: &Path, seed: &[u8; 32]) -> Result<()> {
-    let key_b64 = STANDARD.encode(seed);
+    let key_b64 = Zeroizing::new(STANDARD.encode(seed));
     let mut file = create_private_key_file(path)
         .with_context(|| format!("failed to write private key: {}", path.display()))?;
     file.write_all(key_b64.as_bytes())
@@ -196,12 +308,6 @@ fn create_private_key_file(path: &Path) -> std::io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(path)
-}
-
-fn enforce_private_key_permissions(path: &Path) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to set key permissions: {}", path.display()))?;
-    Ok(())
 }
 
 /// PKCS#8 v2 (RFC 8410) wrapping of Ed25519 seed + public key.

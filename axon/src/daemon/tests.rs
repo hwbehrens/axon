@@ -12,11 +12,15 @@ use crate::message::{AgentId, Envelope, MAX_MESSAGE_SIZE, MessageKind};
 use crate::request_broker::RequestBroker;
 use crate::transport::{ConnectionManager, InboundReceiver};
 
-use super::{
-    CANDIDATE_BROADCAST_INTERVAL, CandidateBroadcast, MAX_INFLIGHT_WHO_CAN, PendingCandidate,
-    flush_candidates, make_response_handler, reconcile_after_lag, release_lease_if_client_gone,
-    reserve_who_can, subscribe_inbound_counted, truncate,
+use super::candidates::{
+    CANDIDATE_BROADCAST_INTERVAL, CandidateBroadcast, PendingCandidate, flush_candidates,
 };
+use super::commands::reserve_permit;
+use super::event_loop::truncate;
+use super::handler_lifecycle::{
+    make_response_handler, reconcile_after_lag, release_lease_if_client_gone,
+};
+use super::{MAX_INFLIGHT_WHO_CAN, subscribe_inbound_counted};
 
 fn local_id() -> AgentId {
     AgentId::parse("ed25519.cccccccccccccccccccccccccccccccc").unwrap()
@@ -203,9 +207,21 @@ async fn lag_reconcile_keeps_live_lease_and_releases_gone_lease() {
 async fn who_can_budget_rejects_overflow_with_typed_backpressure() {
     let budget = Arc::new(Semaphore::new(MAX_INFLIGHT_WHO_CAN));
     let permits: Vec<_> = (0..MAX_INFLIGHT_WHO_CAN)
-        .map(|_| reserve_who_can(&budget, None).expect("within budget"))
+        .map(|_| {
+            reserve_permit(
+                &budget,
+                "too many concurrent who_can queries; retry shortly",
+                None,
+            )
+            .expect("within budget")
+        })
         .collect();
-    let reply = reserve_who_can(&budget, Some("req-1".into())).expect_err("overflow");
+    let reply = reserve_permit(
+        &budget,
+        "too many concurrent who_can queries; retry shortly",
+        Some("req-1".into()),
+    )
+    .expect_err("overflow");
     match *reply {
         DaemonReply::Error {
             ok, error, req_id, ..
@@ -218,7 +234,12 @@ async fn who_can_budget_rejects_overflow_with_typed_backpressure() {
     }
     drop(permits);
     assert!(
-        reserve_who_can(&budget, None).is_ok(),
+        reserve_permit(
+            &budget,
+            "too many concurrent who_can queries; retry shortly",
+            None
+        )
+        .is_ok(),
         "released slots must be reusable"
     );
 }

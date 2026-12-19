@@ -5,7 +5,6 @@
 //! and the cross-dial replacement window can be exercised deterministically
 //! — including the aged-incumbent case via an explicit zero window.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tempfile::{TempDir, tempdir};
@@ -14,7 +13,7 @@ use super::*;
 use crate::config::AxonPaths;
 use crate::identity::Identity;
 use crate::peer_directory::{PeerDirectory, PeerIdentity, PeerStore};
-use crate::transport::tls::{build_endpoint, with_handshake_remote_addr};
+use crate::transport::tls::build_endpoint;
 
 fn gate_ok() -> bool {
     true
@@ -109,13 +108,10 @@ async fn handshake_into(
             owner.identity.agent_id(),
         )
         .expect("begin connect");
-    let remote_addr = connecting.remote_address();
-    let (outbound, inbound) =
-        tokio::join!(with_handshake_remote_addr(remote_addr, connecting), async {
-            let incoming = ep_owner.accept().await.expect("incoming");
-            let addr: SocketAddr = incoming.remote_address();
-            with_handshake_remote_addr(addr, incoming.into_future()).await
-        });
+    let (outbound, inbound) = tokio::join!(connecting, async {
+        let incoming = ep_owner.accept().await.expect("incoming");
+        incoming.into_future().await
+    });
     // Endpoints stay alive for as long as the returned connections are used.
     owner.keep_alive(vec![ep_owner]);
     dialer.keep_alive(vec![ep_dialer]);
@@ -157,7 +153,13 @@ async fn fresh_cross_dial_candidate_with_preferred_direction_replaces_incumbent(
             gate_ok,
         )
         .await;
-    assert!(matches!(first, Admission::Accepted { .. }));
+    let (first_gen, first_id) = match first {
+        Admission::Accepted {
+            generation,
+            instance_id,
+        } => (generation, instance_id),
+        _ => panic!("empty slot must accept incumbent"),
+    };
 
     let (_out2, racer_conn) = handshake_into(&owner, &peer_node).await;
     let second = registry
@@ -168,10 +170,22 @@ async fn fresh_cross_dial_candidate_with_preferred_direction_replaces_incumbent(
             gate_ok,
         )
         .await;
-    assert!(
-        matches!(second, Admission::Accepted { .. }),
-        "preferred-direction candidate inside the window must win"
+    let (second_gen, second_id) = match second {
+        Admission::Accepted {
+            generation,
+            instance_id,
+        } => (generation, instance_id),
+        _ => panic!("preferred-direction candidate inside the window must win"),
+    };
+    assert_eq!(
+        first_gen, second_gen,
+        "cross-dial replacement reuses the generation"
     );
+    assert!(
+        second_id > first_id,
+        "cross-dial replacement must allocate a fresh connection instance ID even when generation is unchanged"
+    );
+    assert_eq!(registry.live_connection_id(&peer).await, Some(second_id));
 
     let current = registry.live_slot(&peer).await.expect("authoritative slot");
     assert_eq!(current.stable_id(), racer_conn.stable_id());
@@ -224,7 +238,10 @@ async fn aged_healthy_incumbent_rejects_late_preferred_direction_candidate() {
         )
         .await;
     match admission {
-        Admission::Existing(existing) => {
+        Admission::Existing {
+            connection: existing,
+            ..
+        } => {
             assert_eq!(existing.stable_id(), incumbent_conn.stable_id());
         }
         _ => {
@@ -235,4 +252,34 @@ async fn aged_healthy_incumbent_rejects_late_preferred_direction_candidate() {
     // The authoritative slot is untouched.
     let current = registry.live_slot(&peer).await.expect("incumbent survives");
     assert_eq!(current.stable_id(), incumbent_conn.stable_id());
+}
+
+#[tokio::test]
+async fn closed_registry_rejects_racing_admissions_and_count_excludes_closed_slots() {
+    let (owner, peer_node) = owner_and_peer().await;
+    let peer = AgentId::parse(peer_node.identity.agent_id()).unwrap();
+    let registry = ConnectionRegistry::new(AgentId::parse(owner.identity.agent_id()).unwrap());
+
+    let (_out1, conn1) = handshake_into(&owner, &peer_node).await;
+    assert!(matches!(
+        registry
+            .admit_gated(peer.clone(), conn1.clone(), Direction::Inbound, gate_ok)
+            .await,
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(registry.count().await, 1);
+
+    // Closing the connection must immediately drop it from count() even before
+    // live_slot() reaps it.
+    conn1.close(0u32.into(), b"peer gone");
+    assert_eq!(registry.count().await, 0);
+
+    // Once close_all() runs, no racing handshake may install a new slot.
+    registry.close_all().await;
+    let (_out2, conn2) = handshake_into(&owner, &peer_node).await;
+    let racing = registry
+        .admit_gated(peer.clone(), conn2.clone(), Direction::Outbound, gate_ok)
+        .await;
+    assert!(matches!(racing, Admission::Rejected));
+    assert!(registry.live_slot(&peer).await.is_none());
 }

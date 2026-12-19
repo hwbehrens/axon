@@ -1,65 +1,13 @@
-//! Port allocation and daemon readiness.
-//!
-//! `free_port` probes the OS for an unused UDP port, which leaves a
-//! check-then-bind window: another host process can take the probed port
-//! before the daemon binds it, and that daemon then dies with "failed to
-//! bind QUIC endpoint ... Address already in use" while the test waits for a
-//! socket that will never serve. A bounded retry with a freshly probed port
-//! closes the window; the regression tests force the race deterministically
-//! instead of waiting for host load to win it.
-
-use std::collections::HashSet;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+//! Daemon readiness and port-conflict retry helpers for `daemon_e2e`.
 
 use axon::config::AxonPaths;
 use axon::identity::Identity;
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use serde_json::json;
 
 use super::{
-    RunningDaemon, ipc_command, prepare_pair_with, spawn_with_budget, wait_for_peer_connected,
+    PORT_BIND_ATTEMPTS, RunningDaemon, free_port, ipc_command, is_port_conflict, prepare_pair_with,
+    spawn_with_budget, wait_for_peer_connected, wait_for_task_ready,
 };
-
-/// Startup attempts before giving up on a probed port that another host
-/// process took between the probe and the daemon's UDP bind. Each attempt
-/// probes a fresh port, so a load spike cannot fail the gate with
-/// "failed to bind QUIC endpoint", while a persistent conflict still fails
-/// loudly on the last attempt.
-pub(crate) const PORT_BIND_ATTEMPTS: usize = 3;
-
-pub(crate) fn free_port() -> u16 {
-    // Parallel e2e tests each spawn daemons; a naive bind-and-release probe
-    // can hand the same port to two tests, making one daemon unbindable or
-    // pointing dials at the wrong daemon. Register every handed-out port for
-    // the lifetime of the test binary so in-process allocations are unique.
-    // Cross-process collisions (the probe-to-bind TOCTOU window) are handled
-    // by the startup helpers, which retry on a bind conflict.
-    static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
-    loop {
-        let port = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if claimed.lock().unwrap().insert(port) {
-            return port;
-        }
-    }
-}
-
-/// True when a failed daemon start is an address-in-use bind conflict: the
-/// probe-to-bind race that retrying with a fresh port can win.
-pub(crate) fn is_port_conflict(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
-    })
-}
 
 /// Spawn a single daemon and wait until it serves IPC, retrying with a
 /// fresh port on a bind conflict.
@@ -71,8 +19,8 @@ pub(crate) async fn spawn_ready(
     spawn_ready_with(root, paths, identity, free_port).await
 }
 
-/// `spawn_ready` with an injectable port source, so the stolen-port
-/// regression test can force the probe-to-bind race.
+/// `spawn_ready` with an injectable port source so the stolen-port regression
+/// test can force the probe-to-bind race deterministically.
 pub(crate) async fn spawn_ready_with(
     root: tempfile::TempDir,
     paths: AxonPaths,
@@ -98,58 +46,10 @@ pub(crate) async fn spawn_ready_with(
     }
 }
 
-/// Wait until the daemon serves IPC. The `whoami` round trip is handled by
-/// the daemon's command loop, which starts only after the QUIC endpoint is
-/// bound: unlike raw socket-path existence, this cannot report a daemon that
-/// is about to die of a bind failure as ready.
 pub(crate) async fn wait_for_ready(daemon: &mut RunningDaemon) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if daemon.task.as_ref().is_some_and(|task| task.is_finished()) {
-            let task = daemon.task.take().expect("checked finished above");
-            let result = task
-                .await
-                .map_err(|error| anyhow::anyhow!("daemon task failed: {error}"))?;
-            return match result {
-                Ok(()) => Err(anyhow::anyhow!("daemon exited before serving IPC")),
-                Err(error) => Err(error),
-            };
-        }
-        if ipc_probe(&daemon.paths.socket).await {
-            return Ok(());
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "daemon IPC did not become ready: {}",
-            daemon.paths.socket.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_task_ready(&daemon.paths.socket, &mut daemon.task).await
 }
 
-/// One `whoami` round trip; false until the daemon serves commands.
-async fn ipc_probe(socket: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(socket).await else {
-        return false;
-    };
-    if stream.write_all(b"{\"cmd\":\"whoami\"}\n").await.is_err() {
-        return false;
-    }
-    let mut line = String::new();
-    let read = tokio::time::timeout(
-        Duration::from_secs(1),
-        BufReader::new(stream).read_line(&mut line),
-    )
-    .await;
-    if !matches!(read, Ok(Ok(n)) if n > 0) {
-        return false;
-    }
-    serde_json::from_str::<Value>(&line).is_ok_and(|reply| reply["ok"] == json!(true))
-}
-
-/// A host process can take a probed port between `free_port` and the
-/// daemon's UDP bind; startup must retry with a fresh port instead of
-/// failing the gate with "failed to bind QUIC endpoint".
 #[tokio::test]
 async fn stolen_probed_port_is_retried_for_a_single_daemon() {
     let stolen = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -178,8 +78,6 @@ async fn stolen_probed_port_is_retried_for_a_single_daemon() {
         probed.len() >= 2,
         "a bound probed port must trigger a retry: {probed:?}"
     );
-    // The daemon must have bound the retry port: while it runs, that port is
-    // held and a second wildcard bind is refused.
     let retry_port = probed[1];
     assert!(
         std::net::UdpSocket::bind(("0.0.0.0", retry_port)).is_err(),
@@ -195,9 +93,6 @@ async fn stolen_probed_port_is_retried_for_a_single_daemon() {
     );
 }
 
-/// The pair path must retry with fresh ports *and* re-enroll: locators
-/// persisted for the first attempt would leave the retried daemons dialing
-/// a dead port.
 #[tokio::test]
 async fn stolen_probed_port_is_retried_for_a_daemon_pair() {
     let stolen = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -220,8 +115,6 @@ async fn stolen_probed_port_is_retried_for_a_daemon_pair() {
         "a bound probed port must trigger a pair retry, attempts={attempts}"
     );
 
-    // Re-enrollment with the retried ports must still connect the pair and
-    // carry traffic.
     wait_for_peer_connected(&daemon_a.paths.socket, daemon_b.identity.agent_id()).await;
     let ack = ipc_command(
         &daemon_a.paths.socket,

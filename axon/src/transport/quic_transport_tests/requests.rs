@@ -19,12 +19,7 @@ async fn send_request_bidirectional_default_error() {
 
     let result = pair
         .transport_a
-        .send_to(
-            &pair.directory_a,
-            &peer_b,
-            request.clone(),
-            Duration::from_secs(5),
-        )
+        .send_to(&peer_b, request.clone(), Duration::from_secs(5))
         .await
         .expect("send");
     let response = result.expect("expected response");
@@ -56,7 +51,7 @@ async fn send_request_rejects_invalid_bidirectional_reply() {
 
     let err = pair
         .transport_a
-        .send_to(&pair.directory_a, &peer_b, request, Duration::from_secs(5))
+        .send_to(&peer_b, request, Duration::from_secs(5))
         .await
         .expect_err("invalid bidirectional reply should be rejected");
     eprintln!("DEBUG err: {err:#}");
@@ -90,13 +85,16 @@ async fn unknown_bidi_kind_is_answered_with_unsupported_kind() {
 
     let request = Envelope::new(
         agent_a.clone(),
-        peer_b,
+        peer_b.clone(),
         MessageKind::unknown("future_kind_v99"),
         json!({"future": true}),
     );
+    let wire_bytes = request.wire_encode().unwrap();
     let response = crate::transport::connection::send_request(
         &connection,
-        request.clone(),
+        &peer_b,
+        request.id,
+        &wire_bytes,
         &agent_a,
         Instant::now() + Duration::from_secs(5),
     )
@@ -143,13 +141,16 @@ async fn expired_budget_fails_before_the_bidi_stream_open_without_ambiguity() {
 
     let request = Envelope::new(
         agent_a.clone(),
-        peer_b,
+        peer_b.clone(),
         MessageKind::Request,
         json!({"question": "budget already gone?"}),
     );
+    let wire_bytes = request.wire_encode().unwrap();
     let err = crate::transport::connection::send_request(
         &connection,
-        request,
+        &peer_b,
+        request.id,
+        &wire_bytes,
         &agent_a,
         Instant::now() - Duration::from_secs(1),
     )
@@ -201,13 +202,16 @@ async fn in_flight_bidi_open_timeout_is_classified_pre_send() {
 
     let request = Envelope::new(
         agent_a.clone(),
-        peer_b,
+        peer_b.clone(),
         MessageKind::Request,
         json!({ "question": "any credit left?" }),
     );
+    let wire_bytes = request.wire_encode().unwrap();
     let err = crate::transport::connection::send_request(
         &connection,
-        request,
+        &peer_b,
+        request.id,
+        &wire_bytes,
         &agent_a,
         Instant::now() + Duration::from_millis(300),
     )
@@ -252,12 +256,7 @@ async fn send_with_timeout_honors_custom_request_timeout() {
 
     let err = pair
         .transport_a
-        .send_to(
-            &pair.directory_a,
-            &peer_b,
-            request,
-            Duration::from_millis(50),
-        )
+        .send_to(&peer_b, request, Duration::from_millis(50))
         .await
         .expect_err("custom request timeout should be enforced");
     // The whole exchange (including the refresh-and-retry dial) is bounded

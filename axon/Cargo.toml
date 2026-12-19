@@ -9,7 +9,7 @@ keywords = ["agent", "messaging", "quic", "ipc", "p2p"]
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 # `aws-lc-rs` is deliberately not enabled: AXON installs the `ring` crypto provider and
 # performs its own certificate pinning, so pulling in AWS-LC (and its cmake/bindgen C build)
@@ -33,6 +33,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 x509-parser = "0.18"
 getrandom = "0.4"
+zeroize = "1"
 libc = "0.2" # Required for Unix peer credentials (Linux SO_PEERCRED, macOS getpeereid) — no std-only API
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
@@ -54,3 +55,8 @@ harness = false
 [[bench]]
 name = "ipc_bench"
 harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

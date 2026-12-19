@@ -17,7 +17,7 @@ fn malformed_envelope_reason_is_bounded() {
     let huge = "x".repeat(4096);
     let err = serde_json::from_str::<u64>(&format!("\"{huge}\"")).expect_err("not a u64");
     let text = err.to_string();
-    let reason = super::streams::bounded_malformed_reason(&err);
+    let reason = bounded_malformed_reason(&err);
     assert!(
         reason.chars().count() <= 257,
         "logged reason must be bounded, got {} chars",

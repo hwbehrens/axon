@@ -21,9 +21,34 @@ use super::protocol::{
 };
 use crate::message::Envelope;
 
-#[path = "request_event.rs"]
-mod request_event;
-pub use request_event::RequestEventError;
+/// Why delivering an inbound request event to the handler failed.
+///
+/// Classifies framing failures separately from disconnected/overflowed
+/// handlers so one oversized wire-legal request fails only that request
+/// while a live handler keeps its lease (spec/IPC.md §2, §6.2, §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestEventError {
+    TooLarge(usize),
+    Serialize(String),
+    Disconnected,
+    QueueOverflow,
+}
+
+impl std::fmt::Display for RequestEventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(bytes) => write!(
+                f,
+                "IPC request event exceeds the line limit ({bytes} bytes)"
+            ),
+            Self::Serialize(err) => write!(f, "failed to serialize request event: {err}"),
+            Self::Disconnected => write!(f, "IPC request handler disconnected"),
+            Self::QueueOverflow => write!(f, "IPC request handler queue overflowed"),
+        }
+    }
+}
+
+impl std::error::Error for RequestEventError {}
 
 #[derive(Clone)]
 struct ClientHandle {
@@ -76,28 +101,24 @@ impl IpcServer {
         config: IpcServerConfig,
     ) -> Result<(Self, mpsc::Receiver<CommandEvent>)> {
         if socket_path.exists() {
-            let meta = tokio::fs::symlink_metadata(&socket_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to read metadata for socket path: {}",
-                        socket_path.display()
-                    )
-                })?;
+            let meta = fs::symlink_metadata(&socket_path).with_context(|| {
+                format!(
+                    "failed to read metadata for socket path: {}",
+                    socket_path.display()
+                )
+            })?;
             if !meta.file_type().is_socket() {
                 anyhow::bail!(
                     "refusing to remove non-socket file at socket path: {}",
                     socket_path.display()
                 );
             }
-            tokio::fs::remove_file(&socket_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to remove stale unix socket: {}",
-                        socket_path.display()
-                    )
-                })?;
+            fs::remove_file(&socket_path).with_context(|| {
+                format!(
+                    "failed to remove stale unix socket: {}",
+                    socket_path.display()
+                )
+            })?;
         }
 
         // Bind inside a private staging dir, then rename into place. The
@@ -161,17 +182,58 @@ impl IpcServer {
             clients.get(&client_id).map(|client| client.tx.clone())
         };
         if let Some(tx) = tx {
-            // Non-blocking: control commands send their replies from the
-            // daemon's control loop, so awaiting queue capacity here would
-            // let one non-reading client stall every other client's
-            // commands (I7). Queue overflow disconnects the lagging client
-            // instead of silently dropping the reply (spec/IPC.md §7), the
-            // same policy broadcasts already use.
+            // Non-blocking: control commands reply from the event loop, so
+            // awaiting queue capacity would let one stalled client block
+            // unrelated clients. Queue overflow disconnects the lagging client
+            // instead of silently dropping replies (spec/IPC.md §7).
             if tx.try_send(line).is_err() {
                 self.close_client(client_id).await;
             }
         }
         Ok(())
+    }
+
+    /// Deliver an inbound request event to the handler client, classifying
+    /// framing failures separately from gone/overflow-closed handlers.
+    pub async fn try_send_request_event(
+        &self,
+        client_id: u64,
+        envelope: &Envelope,
+    ) -> std::result::Result<(), RequestEventError> {
+        let event = DaemonReply::RequestEvent {
+            event: "request",
+            request_id: envelope.id,
+            from: envelope
+                .from
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            envelope: envelope.clone(),
+        };
+        let line = match encode_reply_line(&event) {
+            Ok(line) => line,
+            Err(EncodeLineError::TooLarge(bytes)) => {
+                return Err(RequestEventError::TooLarge(bytes));
+            }
+            Err(EncodeLineError::Serialize(err)) => {
+                return Err(RequestEventError::Serialize(err));
+            }
+        };
+        let client = self.clients.lock().await.get(&client_id).cloned();
+        let Some(client) = client else {
+            return Err(RequestEventError::Disconnected);
+        };
+        match client.tx.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.close_client(client_id).await;
+                Err(RequestEventError::Disconnected)
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.close_client(client_id).await;
+                Err(RequestEventError::QueueOverflow)
+            }
+        }
     }
 
     pub async fn broadcast_inbound(&self, envelope: &Envelope) -> Result<()> {
@@ -401,14 +463,23 @@ impl IpcServer {
                 tracing::debug!(client_id, peer_uid = ?peer_uid, "accepted IPC client connection");
 
                 let (out_tx, out_rx) = mpsc::channel::<Arc<str>>(max_client_queue);
-                let cancel = CancellationToken::new();
-                clients.lock().await.insert(
-                    client_id,
-                    ClientHandle {
-                        tx: out_tx.clone(),
-                        cancel: cancel.clone(),
-                    },
-                );
+                // Child of `server_cancel` so shutdown cancels this client even
+                // if `shutdown()` races client insertion.
+                let cancel = server_cancel.child_token();
+                {
+                    let mut guard = clients.lock().await;
+                    if server_cancel.is_cancelled() {
+                        drop(socket);
+                        break;
+                    }
+                    guard.insert(
+                        client_id,
+                        ClientHandle {
+                            tx: out_tx.clone(),
+                            cancel: cancel.clone(),
+                        },
+                    );
+                }
 
                 let clients_for_remove = clients.clone();
                 let cmd_tx_for_client = cmd_tx.clone();

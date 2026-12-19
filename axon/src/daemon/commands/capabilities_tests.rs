@@ -1,7 +1,9 @@
 use serde_json::json;
 
-use super::match_services;
-use crate::manifest::{Manifest, ServiceEntry};
+use super::{match_services, record_pulled_manifest};
+use crate::manifest::{Manifest, ManifestCache, ServiceEntry};
+use crate::message::AgentId;
+use crate::transport::ConnectionId;
 
 fn manifest_with_services(entries: &[(&str, &str)]) -> Manifest {
     let services: Vec<ServiceEntry> = entries
@@ -49,4 +51,42 @@ fn substring_matches_id_and_description_case_insensitively() {
 fn whitespace_only_query_lists_everything() {
     let manifest = manifest_with_services(&[("a", "does a")]);
     assert_eq!(match_services(Some("   "), &manifest).len(), 1);
+}
+
+#[test]
+fn pull_from_superseded_connection_is_discarded_not_cached() {
+    let cache = ManifestCache::new();
+    let peer = AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let old_conn = ConnectionId::from_raw_for_test(1);
+    let new_conn = ConnectionId::from_raw_for_test(2);
+
+    let stored = record_pulled_manifest(
+        &cache,
+        &peer,
+        (old_conn, Some(new_conn)),
+        manifest_with_services(&[("old_svc", "stale")]),
+    );
+    assert!(!stored, "pull from superseded connection must be rejected");
+    assert!(cache.get(&peer, old_conn).is_none());
+    assert!(cache.get(&peer, new_conn).is_none());
+
+    let stored = record_pulled_manifest(
+        &cache,
+        &peer,
+        (new_conn, None),
+        manifest_with_services(&[("old_svc", "stale")]),
+    );
+    assert!(!stored);
+
+    let stored = record_pulled_manifest(
+        &cache,
+        &peer,
+        (new_conn, Some(new_conn)),
+        manifest_with_services(&[("new_svc", "fresh")]),
+    );
+    assert!(stored);
+    assert_eq!(
+        cache.get(&peer, new_conn).unwrap().services()[0].id,
+        "new_svc"
+    );
 }

@@ -10,8 +10,12 @@ use super::*;
 
 #[tokio::test]
 async fn paused_overlong_line_client_is_replied_then_closed_within_bound() {
-    let (daemon_a, _daemon_b) = prepare_pair().await;
-    let socket = daemon_a.paths.socket.clone();
+    let root = tempfile::tempdir().unwrap();
+    let paths = AxonPaths::from_root(PathBuf::from(root.path()));
+    paths.ensure_root_exists().unwrap();
+    let identity = Identity::load_or_generate(&paths).unwrap();
+    let daemon = spawn_ready(root, paths, identity).await;
+    let socket = daemon.paths.socket.clone();
 
     let stream = UnixStream::connect(&socket).await.unwrap();
     let (read, mut write) = stream.into_split();
@@ -60,6 +64,5 @@ async fn paused_overlong_line_client_is_replied_then_closed_within_bound() {
     let ack = ipc_command(&socket, json!({"cmd": "status"})).await;
     assert_eq!(ack["ok"], json!(true));
 
-    daemon_a.stop().await;
-    _daemon_b.stop().await;
+    daemon.stop().await;
 }

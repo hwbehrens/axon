@@ -156,7 +156,7 @@ fn client_endpoint(identity: &Identity, verifier: Arc<dyn ServerCertVerifier>) -
         .make_quic_certificate()
         .expect("client certificate");
     let cert_chain = vec![CertificateDer::from(cert.cert_der)];
-    let key = PrivatePkcs8KeyDer::from(cert.key_der);
+    let key = PrivatePkcs8KeyDer::from(cert.key_der.as_slice().to_vec());
     let mut config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -277,7 +277,7 @@ async fn stalled_handshake_does_not_block_later_inbound_connections() {
         json!({"probe": true}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, message, Duration::from_secs(5))
+        .send_to(&agent_b, message, Duration::from_secs(5))
         .await
         .expect("later handshake must not be blocked by the stalled one");
 

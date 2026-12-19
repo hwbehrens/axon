@@ -433,3 +433,26 @@ fn matches_pubkey_base64_reports_binding_truthfully() {
     let other_key = STANDARD.encode([8u8; 32]);
     assert!(!matching.matches_pubkey_base64(&other_key).unwrap());
 }
+
+#[test]
+fn pretty_printed_wire_payload_is_compacted_on_decode() {
+    // spec/WIRE_FORMAT.md §6.1 permits pretty-printed JSON on the wire,
+    // while IPC framing forbids literal newlines inside a line.
+    let id = Uuid::new_v4();
+    let pretty = format!(
+        "{{\n  \"id\": \"{id}\",\n  \"kind\": \"message\",\n  \"payload\": {{\n    \"nested\": {{\n      \"ok\": true\n    }}\n  }}\n}}"
+    );
+    let env = decode(pretty.as_bytes()).expect("pretty JSON must decode");
+    assert!(
+        !env.payload.get().contains('\n') && !env.payload.get().contains('\r'),
+        "decoded payload must be compacted to stay single-line for IPC framing: {}",
+        env.payload.get()
+    );
+    assert_eq!(env.payload_value().unwrap()["nested"]["ok"], json!(true));
+    let wire = encode(&env).expect("encode compacted envelope");
+    let roundtripped = decode(&wire).expect("re-decode compacted envelope");
+    assert_eq!(
+        env, roundtripped,
+        "canonical decode->encode->decode must round-trip identically"
+    );
+}

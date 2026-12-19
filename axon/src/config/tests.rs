@@ -18,11 +18,10 @@ async fn missing_config_uses_local_defaults() {
 async fn config_contains_only_local_daemon_settings() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(
+    std::fs::write(
         &path,
         "name: alice\nport: 7200\nadvertise_addr: alice.local:7200\n",
     )
-    .await
     .expect("write config");
 
     let config = Config::load(&path).await.expect("load config");
@@ -36,11 +35,10 @@ async fn config_contains_only_local_daemon_settings() {
 async fn legacy_peer_entries_are_rejected_instead_of_imported() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(
+    std::fs::write(
         &path,
         "peers:\n  - agent_id: ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    addr: 127.0.0.1:7100\n    pubkey: invalid\n",
     )
-    .await
     .expect("write config");
 
     let error = Config::load(&path)
@@ -54,17 +52,13 @@ async fn legacy_peer_entries_are_rejected_instead_of_imported() {
 async fn config_load_rejects_semantically_invalid_values() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "port: 0\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "port: 0\n").expect("write config");
     let error = Config::load(&path)
         .await
         .expect_err("port 0 must not load as a valid config");
     assert!(format!("{error:#}").contains("port 0"), "error: {error:#}");
 
-    tokio::fs::write(&path, "name: \"   \"\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "name: \"   \"\n").expect("write config");
     let error = Config::load(&path)
         .await
         .expect_err("blank name must not load as a valid config");
@@ -90,9 +84,7 @@ fn persisted_config_validate_accepts_defaults_and_boundaries() {
 async fn save_persisted_config_replaces_atomically_and_leaves_no_temp_files() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "name: old\n")
-        .await
-        .expect("seed config");
+    std::fs::write(&path, "name: old\n").expect("seed config");
     let replacement = PersistedConfig {
         name: Some("new".to_string()),
         port: Some(7200),
@@ -122,9 +114,7 @@ async fn save_persisted_config_replaces_atomically_and_leaves_no_temp_files() {
 async fn parse_error_context_is_accurate_without_legacy_peers() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "name: [unclosed\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "name: [unclosed\n").expect("write config");
 
     let error = load_persisted_config(&path)
         .await
@@ -140,9 +130,7 @@ async fn legacy_peer_hint_ignores_field_name_in_source_text() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
     // The rendered parse error quotes this line, comment included.
-    tokio::fs::write(&path, "port: nope # unknown field `peers`\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "port: nope # unknown field `peers`\n").expect("write config");
 
     let error = load_persisted_config(&path)
         .await
@@ -157,9 +145,7 @@ async fn legacy_peer_hint_ignores_field_name_in_source_text() {
 async fn duplicate_keys_are_rejected() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
-    tokio::fs::write(&path, "port: 7200\nport: 7300\n")
-        .await
-        .expect("write config");
+    std::fs::write(&path, "port: 7200\nport: 7300\n").expect("write config");
 
     load_persisted_config(&path)
         .await
@@ -168,9 +154,8 @@ async fn duplicate_keys_are_rejected() {
 
 /// Pins every observable difference from `serde_yaml` 0.9 found by the
 /// differential probe for the `serde-saphyr` swap (DEC-030), so a future
-/// parser change surfaces here instead of in a user's `config.yaml`. `name`
-/// and `port` values still pass through [`PersistedConfig::validate`];
-/// `advertise_addr` has no semantic gate.
+/// parser change surfaces here instead of in a user's `config.yaml`. `name`,
+/// `port`, and `advertise_addr` still pass through [`PersistedConfig::validate`].
 #[tokio::test]
 async fn yaml_semantics_that_changed_with_the_parser_swap() {
     let alice_7200 = PersistedConfig {
@@ -205,9 +190,7 @@ async fn yaml_semantics_that_changed_with_the_parser_swap() {
     let root = tempdir().expect("tempdir");
     let path = root.path().join("config.yaml");
     for (document, expected) in cases {
-        tokio::fs::write(&path, document)
-            .await
-            .expect("write config");
+        std::fs::write(&path, document).expect("write config");
         let loaded = load_persisted_config(&path).await;
         match expected {
             Some(expected) => {
@@ -317,31 +300,50 @@ fn ensure_root_exists_rejects_symlinked_root() {
 }
 
 #[test]
-fn discover_with_override_ignores_blank_axon_root_env() {
-    // Env mutation must be serialized against other env-touching tests.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
+fn resolve_root_enforces_override_env_and_home_precedence() {
+    let override_path = std::path::Path::new("/tmp/cli-override");
 
-    // SAFETY: single-threaded access to this process env var is guaranteed
-    // by ENV_LOCK; no other test reads AXON_ROOT concurrently.
-    let previous = std::env::var("AXON_ROOT").ok();
-    unsafe { std::env::set_var("AXON_ROOT", "   \t") };
-    let discovered = AxonPaths::discover_with_override(None).expect("discover falls through");
-    match previous {
-        Some(value) => unsafe { std::env::set_var("AXON_ROOT", value) },
-        None => unsafe { std::env::remove_var("AXON_ROOT") },
-    }
-
-    assert_eq!(
-        discovered.root,
-        std::env::var("HOME")
-            .map(|home| std::path::PathBuf::from(home).join(".axon"))
-            .unwrap_or_default(),
-        "a blank AXON_ROOT must fall through to HOME discovery"
-    );
-
-    let override_root = tempdir().expect("tempdir");
+    // CLI override beats AXON_ROOT and HOME.
     let overridden =
-        AxonPaths::discover_with_override(Some(override_root.path())).expect("override wins");
-    assert_eq!(overridden.root, override_root.path());
+        AxonPaths::resolve_root(Some(override_path), Some("/tmp/env-root"), Some("/home/u"))
+            .expect("override wins");
+    assert_eq!(overridden.root, override_path);
+
+    // Non-blank AXON_ROOT beats HOME when no CLI override is present.
+    let from_env =
+        AxonPaths::resolve_root(None, Some("/tmp/env-root"), Some("/home/u")).expect("env wins");
+    assert_eq!(from_env.root, std::path::Path::new("/tmp/env-root"));
+
+    // Blank/whitespace AXON_ROOT falls through to HOME/.axon.
+    let from_home = AxonPaths::resolve_root(None, Some("   \t"), Some("/home/u"))
+        .expect("blank AXON_ROOT falls through to HOME");
+    assert_eq!(from_home.root, std::path::Path::new("/home/u/.axon"));
+
+    // Missing or empty HOME errors clearly when neither override nor AXON_ROOT is set.
+    assert!(AxonPaths::resolve_root(None, None, None).is_err());
+    assert!(AxonPaths::resolve_root(None, Some("  "), Some("")).is_err());
+}
+
+#[test]
+fn persisted_config_validate_rejects_invalid_advertise_addr() {
+    let bad = PersistedConfig {
+        name: None,
+        port: None,
+        advertise_addr: Some("not-a-valid-locator".to_string()),
+    };
+    assert!(bad.validate().is_err());
+
+    let port_zero = PersistedConfig {
+        name: None,
+        port: None,
+        advertise_addr: Some("127.0.0.1:0".to_string()),
+    };
+    assert!(port_zero.validate().is_err());
+
+    let valid = PersistedConfig {
+        name: None,
+        port: None,
+        advertise_addr: Some("alice.tailnet:7100".to_string()),
+    };
+    assert!(valid.validate().is_ok());
 }

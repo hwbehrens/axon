@@ -80,41 +80,10 @@ prompts/                   Structured review and interrogation protocols
 
 axon/                      Rust implementation (Cargo crate)
   Cargo.toml               Dependencies and package metadata (Rust 2024 edition)
-  Makefile                 Canonical build/test/verify entrypoints
-  src/
-    main.rs                CLI entrypoint (thin delegator to app::run)
-    lib.rs                 Crate root
-    app/                   Binary-only code (CLI, doctor, examples)
-      mod.rs               App module declarations
-      run.rs               CLI struct, Commands enum, run() logic, helpers
-      run_tests.rs         Tests for CLI parsing and helpers
-      examples.rs          Annotated example interactions
-      cli/                 CLI helpers (IPC client, formatting, config commands)
-        mod.rs, config_cmd.rs, format.rs, identity_output.rs, ipc_client.rs, notify_payload.rs (+ test files)
-      doctor/              Doctor diagnostics and checks
-        mod.rs             DoctorArgs, DoctorReport, run()
-        identity_check.rs
-        checks/            Split check modules (state_root, daemon_artifacts, peer_store, config)
-    config/                Local YAML settings (name, port, advertise_addr)
-      mod.rs, tests.rs
-    daemon/                Daemon orchestration and lifecycle
-    discovery/             Bonjour/mDNS candidate observations
-      mod.rs, tests.rs
-    identity/              Ed25519 identity + agent_id derivation
-      mod.rs, tests.rs
-    ipc/                   Unix socket IPC protocol + server
-      mod.rs, auth.rs, protocol.rs, server.rs, client_handler.rs, server_tests.rs
-    message/               Known/unknown MessageKind, Envelope, encode/decode
-    peer_directory/        Logical peer authority, observations, atomic store, pin snapshots
-      mod.rs, state.rs, types.rs, store.rs, tests.rs
-    peer_token/            Peer token encoding/decoding
-      mod.rs, tests.rs
-    manifest/              Capability manifests: describe schema, bounds, remote cache
-      mod.rs, types.rs, cache.rs, tests
-    request_broker/        IPC handler lease and inbound request correlation
-      mod.rs, tests.rs
-    transport/             ConnectionManager, QUIC/TLS, generations, reconnect, framing
-  tests/                   Integration, spec compliance, adversarial, e2e tests
+  Makefile                 Canonical build/test/verify/baseline entrypoints
+  scripts/                 Reproducible measurement scripts (e.g. measure_baseline.sh)
+  src/                     Library modules + binary-only `app/` (see `docs/agent-index.json` for full routing)
+  tests/                   Integration, spec compliance, adversarial, CLI/doctor contract, e2e tests
   benches/                 Criterion benchmarks
   fuzz/                    cargo-fuzz harness + fuzz_targets/
   proptest-regressions/    Persisted proptest failures (commit these)
@@ -134,23 +103,10 @@ Client (OpenClaw/CLI) ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/U
 - **Doctor CLI**: `axon doctor` checks state-root health, identity material, local config, canonical peer-store integrity, and unsupported legacy state.
 - **Messages**: JSON envelopes with UUID, kind, payload, and optional ref. The five interpreted kinds are `request`, `response`, `message`, `error`, and `describe`; unknown strings are retained losslessly. `describe` is answered by the receiving daemon from the manifest published at `serve` time (see `axon/src/manifest/`).
 
-## Module Map (summary)
+## Routing & Architectural Traces
 
-Use this to navigate quickly; for the full "change → file(s)" table, see `CONTRIBUTING.md`.
-
-- **Daemon lifecycle / orchestration**: `axon/src/daemon/`
-- **Discovery observations (Bonjour/mDNS)**: `axon/src/discovery/`
-- **Transport (QUIC/TLS/connections/framing)**: `axon/src/transport/`
-- **Message kinds + envelopes + encode/decode**: `axon/src/message/`
-- **IPC protocol + server**: `axon/src/ipc/`
-- **IPC client handler**: `axon/src/ipc/client_handler.rs`
-- **Identity + agent_id derivation**: `axon/src/identity/`
-- **Config parsing**: `axon/src/config/`
-- **Peer authority + pinning**: `axon/src/peer_directory/`
-- **Inbound request correlation**: `axon/src/request_broker/`
-- **Capability manifests**: `axon/src/manifest/`
-- **CLI**: `axon/src/app/` (CLI definitions in `app/run.rs`, helpers in `app/cli/`)
-- **Doctor diagnostics**: `axon/src/app/doctor/`
+- **Canonical subsystem/task map:** [`docs/agent-index.json`](./docs/agent-index.json) (use it instead of duplicating file lists).
+- **End-to-end traces (enroll/revoke, send/retry/reply, serve/discover):** [`CONTRIBUTING.md`](./CONTRIBUTING.md#subsystem-routing--architectural-traces).
 
 ## Key Invariants (summary)
 
@@ -204,7 +160,7 @@ Detailed requirements and recipes live in `CONTRIBUTING.md`. Key conventions:
 - **Property-based tests** use `proptest`. Commit `proptest-regressions/` when generated.
 - **Fuzz targets** live in `axon/fuzz/fuzz_targets/`. Add one for any new deserialization entrypoint.
 - **Mutation testing** via `cargo-mutants` validates test suite quality.
-- **File size limit**: all Rust source files (`.rs`) must stay under 500 lines. Split into submodules when approaching.
+- **File cohesion guardrail**: organize modules by natural responsibility rather than artificial line splits; CI enforces a 1,000-line monolith ceiling on `.rs` files.
 - **Module structure conventions**: all top-level modules are directory modules (`<name>/mod.rs`), binary-only code lives under `app/`, tests live inside their module directory. Full rules in `CONTRIBUTING.md` § "Module structure conventions".
 
 ## Nested AGENTS index

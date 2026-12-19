@@ -406,3 +406,55 @@ async fn candidate_refresh_at_observation_capacity_still_updates_liveness() {
         .expect("candidate");
     assert_eq!(candidate.observations.len(), MAX_OBSERVATIONS_PER_PEER);
 }
+
+#[test]
+fn locator_parse_rejects_port_zero_for_ip_literals_and_hostnames() {
+    for invalid in ["127.0.0.1:0", "[::1]:0", "example.com:0"] {
+        let err = PeerLocator::parse(invalid).expect_err("port 0 must be rejected");
+        assert!(
+            err.to_string().contains("non-zero"),
+            "unexpected error for {invalid}: {err}"
+        );
+    }
+    assert!(PeerLocator::parse("127.0.0.1:7100").is_ok());
+    assert!(PeerLocator::parse("[::1]:7100").is_ok());
+
+    let overlong_host = format!("{}:7100", "a".repeat(254));
+    for malformed in [
+        "::1",
+        "2001:db8::42",
+        "[bad]:7100",
+        "http://example.com:7100",
+        "user@host:7100",
+        "host\x1b[31m:7100",
+        "host\0name:7100",
+        overlong_host.as_str(),
+    ] {
+        assert!(
+            PeerLocator::parse(malformed).is_err(),
+            "malformed host locator must be rejected: {malformed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn expire_observations_does_not_report_enrolled_peers_as_expired_candidates() {
+    let (_root, directory) = directory().await;
+    let enrolled = identity(88);
+    let enrolled_id = enrolled.agent_id().clone();
+    directory.enroll(enrolled, Vec::new()).await.unwrap();
+
+    let mut obs = observation(88, "mdns:enrolled:old", "127.0.0.1:7888");
+    let now = Instant::now();
+    obs.observed_at = now - Duration::from_secs(120);
+    directory.observe(obs).await;
+
+    let expired_candidates = directory
+        .expire_observations(now, Duration::from_secs(60))
+        .await;
+    assert!(
+        expired_candidates.is_empty(),
+        "expiring an enrolled peer's observation must not report it as a removed candidate: {expired_candidates:?}"
+    );
+    assert!(directory.get_enrolled(&enrolled_id).await.is_some());
+}

@@ -4,8 +4,6 @@ use crate::identity::Identity;
 use rustls::SignatureScheme;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
-use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tempfile::tempdir;
@@ -33,7 +31,7 @@ fn make_test_verifier() -> PeerCertVerifier {
     PeerCertVerifier {
         expected_pubkeys: pin_map([]),
         pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     }
 }
 
@@ -43,7 +41,7 @@ fn make_test_client_verifier() -> PeerClientCertVerifier {
         expected_pubkeys: pin_map([]),
         roots: vec![],
         pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     }
 }
 
@@ -73,25 +71,70 @@ fn verifier_supported_schemes_include_ed25519() {
 }
 
 #[test]
-fn verifier_supported_schemes_match_ring_provider() {
+fn verifier_supported_schemes_are_ed25519_only() {
     ensure_crypto_provider();
-    let ring_schemes = rustls::crypto::ring::default_provider()
-        .signature_verification_algorithms
-        .supported_schemes();
 
     let server_verifier = make_test_verifier();
     let client_verifier = make_test_client_verifier();
 
     assert_eq!(
         server_verifier.supported_verify_schemes(),
-        ring_schemes,
-        "server verifier schemes must match ring provider exactly"
+        vec![SignatureScheme::ED25519],
+        "AXON pins Ed25519 identity certs exclusively"
     );
     assert_eq!(
         client_verifier.supported_verify_schemes(),
-        ring_schemes,
-        "client verifier schemes must match ring provider exactly"
+        vec![SignatureScheme::ED25519],
+        "AXON pins Ed25519 identity certs exclusively"
     );
+}
+
+#[test]
+fn cert_pubkey_extraction_rejects_trailing_bytes_and_non_ed25519_spki() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
+    let identity = Identity::load_or_generate(&paths).expect("identity");
+    let cert = identity.make_quic_certificate().expect("cert");
+
+    let mut with_trailing = cert.cert_der.clone();
+    with_trailing.push(0x00);
+    let err = extract_ed25519_pubkey_from_cert_der(&with_trailing)
+        .expect_err("trailing DER bytes must be rejected");
+    assert!(err.to_string().contains("trailing"), "err={err}");
+
+    // Generate a non-Ed25519 (ECDSA P-256) self-signed cert via rcgen and
+    // verify our SPKI OID check rejects it.
+    let ecdsa_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ecdsa");
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+    let ecdsa_cert = params.self_signed(&ecdsa_key).expect("ecdsa cert");
+    let err = extract_ed25519_pubkey_from_cert_der(ecdsa_cert.der().as_ref())
+        .expect_err("non-Ed25519 certificate SPKI OID must be rejected");
+    assert!(err.to_string().contains("Ed25519"), "err={err}");
+}
+
+#[test]
+fn pair_request_limiter_caps_entries_and_blocks_key_rotation_floods() {
+    let mut limiter = PairRequestLimiter::default();
+    let t0 = Instant::now();
+    for i in 0..MAX_PAIR_REQUEST_SEEN {
+        let id = format!("ed25519.{i:032x}");
+        assert!(limiter.admit(&id, t0));
+    }
+    assert_eq!(limiter.entries.len(), MAX_PAIR_REQUEST_SEEN);
+    // Additional rotating keys inside the 30s window must fail closed (rate-
+    // limited) instead of evicting unexpired entries and bypassing the window.
+    for i in MAX_PAIR_REQUEST_SEEN..(MAX_PAIR_REQUEST_SEEN + 64) {
+        let id = format!("ed25519.{i:032x}");
+        assert!(
+            !limiter.admit(&id, t0 + Duration::from_secs(1)),
+            "key-rotation flood inside window must be rate-limited"
+        );
+    }
+    assert_eq!(limiter.entries.len(), MAX_PAIR_REQUEST_SEEN);
+    // Once PAIR_REQUEST_LOG_WINDOW expires, entries clear and new peers admit again.
+    let after = format!("ed25519.{:032x}", MAX_PAIR_REQUEST_SEEN + 99);
+    assert!(limiter.admit(&after, t0 + PAIR_REQUEST_LOG_WINDOW));
+    assert_eq!(limiter.entries.len(), 1);
 }
 
 #[test]
@@ -137,7 +180,7 @@ fn server_verifier_accepts_known_peer() {
     let verifier = PeerCertVerifier {
         expected_pubkeys: pubkey_map,
         pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
     let agent_id_string = identity.agent_id().to_string();
@@ -173,7 +216,7 @@ fn server_verifier_accepts_uppercase_expected_agent_id() {
     let verifier = PeerCertVerifier {
         expected_pubkeys: pubkey_map,
         pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
     let server_name = ServerName::try_from(uppercase_id.as_str()).unwrap();
@@ -204,7 +247,7 @@ fn server_verifier_rejects_pubkey_mismatch() {
     let verifier = PeerCertVerifier {
         expected_pubkeys: pubkey_map,
         pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
     let agent_id_string = identity.agent_id().to_string();
@@ -255,7 +298,7 @@ fn client_verifier_accepts_uppercase_pinning_snapshot_key() {
         expected_pubkeys: pubkey_map,
         roots: vec![],
         pair_request_tx: broadcast::channel(8).0,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
     let cert_der = CertificateDer::from(cert.cert_der);
 
@@ -291,7 +334,7 @@ fn unknown_peer_pair_request_is_rate_limited() {
     let verifier = PeerCertVerifier {
         expected_pubkeys: pin_map([]),
         pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
 
     let _ = verifier.verify_server_cert(
@@ -314,8 +357,8 @@ fn unknown_peer_pair_request_is_rate_limited() {
     assert!(pair_request_rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn unknown_peer_pair_request_includes_remote_addr_from_handshake_context() {
+#[test]
+fn unknown_peer_pair_request_emits_none_addr() {
     ensure_crypto_provider();
     let dir = tempdir().expect("tempdir");
     let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
@@ -329,22 +372,18 @@ async fn unknown_peer_pair_request_includes_remote_addr_from_handshake_context()
     let verifier = PeerCertVerifier {
         expected_pubkeys: pin_map([]),
         pair_request_tx,
-        pair_request_seen: Arc::new(Mutex::new(HashMap::new())),
+        pair_request_seen: Arc::new(Mutex::new(PairRequestLimiter::default())),
     };
 
-    let remote_addr: SocketAddr = "127.0.0.1:7444".parse().unwrap();
-    let _ = with_handshake_remote_addr(remote_addr, async {
-        verifier.verify_server_cert(
-            &cert_der,
-            &[],
-            &server_name,
-            &[],
-            rustls::pki_types::UnixTime::now(),
-        )
-    })
-    .await;
+    let _ = verifier.verify_server_cert(
+        &cert_der,
+        &[],
+        &server_name,
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    );
 
     let first = pair_request_rx.try_recv().expect("first pair_request");
     assert_eq!(first.agent_id, agent_id_string);
-    assert_eq!(first.addr.as_deref(), Some("127.0.0.1:7444"));
+    assert_eq!(first.addr, None);
 }

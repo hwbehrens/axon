@@ -115,6 +115,7 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
             display_name: None,
             services: None,
         }],
+        truncated: false,
         req_id: Some("req-3".to_string()),
     };
     group.bench_function("peers", |b| {

@@ -8,8 +8,7 @@ Exactly one terminal outcome > bounded state > handler convenience.
 
 ## File responsibilities
 
-- `mod.rs`: single handler lease, pending request correlation, reply authorization, disconnect/failure completion.
-- `reply_admission.rs`: admission bounds for handler replies (wire frame plus the requester-side IPC `send` reply wrapper).
+- `mod.rs`: single handler lease, pending request correlation, daemon-answered `describe` manifests, reply framing admission, centralized `BrokerState::complete` / `complete_matching` transitions, and bounded `CompletedCache` tombstones.
 
 ## Guardrails
 
@@ -22,5 +21,5 @@ Exactly one terminal outcome > bounded state > handler convenience.
 
 ## Test targets
 
-- Unit: module-local tests in `mod.rs`
+- Unit: `tests.rs`, `replay_tests.rs`, `describe_tests.rs`
 - Integration/spec: `axon/tests/integration.rs`, `axon/tests/spec_compliance.rs`

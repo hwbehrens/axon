@@ -347,15 +347,50 @@ impl Envelope {
         Ok(())
     }
 
-    /// Serialize for QUIC wire transport.
+    /// Compact `payload` when it contains literal line breaks (`\n` or `\r`).
+    ///
+    /// `spec/WIRE_FORMAT.md` §6.1 allows pretty-printed JSON on the QUIC wire,
+    /// while `spec/IPC.md` §2 mandates newline-delimited JSON lines. Because
+    /// `Box<RawValue>` preserves source whitespace verbatim, compacting on
+    /// wire ingress ensures pretty-printed peer payloads never split IPC
+    /// frames while staying zero-cost (one byte scan) for already-compact JSON.
+    pub fn compact_payload(&mut self) -> Result<()> {
+        let raw = self.payload.get();
+        if !raw.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Ok(());
+        }
+        let parsed: Value = serde_json::from_str(raw)?;
+        self.payload = Self::raw_json(&parsed);
+        Ok(())
+    }
+
+    /// Serialize for QUIC wire transport without cloning the payload.
     ///
     /// The wire format carries only `id`, `kind`, `payload`, and optional
-    /// `ref`; daemon-local routing fields (`from`, `to`) are stripped.
+    /// `ref`; daemon-local routing fields (`from`, `to`) are omitted.
     pub fn wire_encode(&self) -> Result<Vec<u8>> {
-        let mut wire = self.clone();
-        wire.from = None;
-        wire.to = None;
-        encode(&wire)
+        #[derive(Serialize)]
+        struct WireEnvelopeRef<'a> {
+            id: Uuid,
+            kind: &'a MessageKind,
+            #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+            ref_id: Option<Uuid>,
+            payload: &'a RawValue,
+        }
+        let wire = WireEnvelopeRef {
+            id: self.id,
+            kind: &self.kind,
+            ref_id: self.ref_id,
+            payload: &self.payload,
+        };
+        let json = serde_json::to_vec(&wire)?;
+        if json.len() > MAX_MESSAGE_SIZE as usize {
+            bail!(
+                "message size {} exceeds maximum {MAX_MESSAGE_SIZE}",
+                json.len()
+            );
+        }
+        Ok(json)
     }
 }
 
@@ -379,7 +414,8 @@ pub fn decode(data: &[u8]) -> Result<Envelope> {
             data.len()
         );
     }
-    let envelope: Envelope = serde_json::from_slice(data)?;
+    let mut envelope: Envelope = serde_json::from_slice(data)?;
+    envelope.compact_payload()?;
     Ok(envelope)
 }
 

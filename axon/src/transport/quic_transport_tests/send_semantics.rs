@@ -25,11 +25,13 @@ fn retry_permitted_allows_only_at_most_once_safe_combinations() {
         inner: anyhow::anyhow!("dial failed"),
         ambiguous: false,
         timed_out: false,
+        message_too_large: false,
     };
     let ambiguous = crate::transport::connection::SendError {
         inner: anyhow::anyhow!("stream died mid-exchange"),
         ambiguous: true,
         timed_out: false,
+        message_too_large: false,
     };
 
     // Requests keep DEC-016's single transport-level retry: reply
@@ -58,11 +60,13 @@ fn retry_permitted_allows_only_at_most_once_safe_combinations() {
         inner: anyhow::anyhow!("send budget exhausted before response read"),
         ambiguous: true,
         timed_out: true,
+        message_too_large: false,
     };
     let pre_send_timeout = crate::transport::connection::SendError {
         inner: anyhow::anyhow!("send budget exhausted before bidi stream open"),
         ambiguous: false,
         timed_out: true,
+        message_too_large: false,
     };
 
     // Deliberate request-retry behavior: DEC-016's single transport-level
@@ -111,9 +115,10 @@ async fn uni_failure_before_any_write_is_classified_pre_send() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let envelope = Envelope::new(agent_a, agent_b, MessageKind::Message, json!({}));
+    let wire_bytes = envelope.wire_encode().unwrap();
     let err = crate::transport::connection::send_unidirectional(
         &connection,
-        envelope,
+        &wire_bytes,
         std::time::Instant::now() + Duration::from_secs(5),
     )
     .await
@@ -154,9 +159,10 @@ async fn in_flight_uni_open_timeout_is_classified_pre_send() {
     }
 
     let envelope = Envelope::new(agent_a, agent_b, MessageKind::Message, json!({}));
+    let wire_bytes = envelope.wire_encode().unwrap();
     let err = crate::transport::connection::send_unidirectional(
         &connection,
-        envelope,
+        &wire_bytes,
         Instant::now() + Duration::from_millis(300),
     )
     .await
@@ -203,7 +209,7 @@ async fn admission_gate_refuses_and_closes_when_not_enrolled() {
             || true,
         )
         .await;
-    assert!(matches!(admitted, Admission::Existing(_)));
+    assert!(matches!(admitted, Admission::Existing { .. }));
 
     // A refused gate (e.g., revoked between handshake and admission) closes
     // the offered connection and installs nothing.
@@ -233,7 +239,7 @@ async fn revoked_peer_is_closed_and_never_redialled() {
         json!({"n": 1}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("initial send");
     assert!(pair.transport_a.has_connection(&agent_b).await);
@@ -254,12 +260,12 @@ async fn revoked_peer_is_closed_and_never_redialled() {
     );
     assert!(
         pair.transport_a
-            .send_to(&pair.directory_a, &agent_b, second, Duration::from_secs(5))
+            .send_to(&agent_b, second, Duration::from_secs(5))
             .await
             .is_err(),
         "revoked peer must be unreachable"
     );
-    pair.transport_a.maintain(&pair.directory_a).await;
+    pair.transport_a.maintain().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !pair.transport_a.has_connection(&agent_b).await,
@@ -277,7 +283,7 @@ async fn cancelled_revoke_still_tears_down_transport() {
 
     let first = Envelope::new(agent_a, agent_b.clone(), MessageKind::Message, json!({}));
     transport
-        .send_to(&directory, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("initial send");
     assert!(transport.has_connection(&agent_b).await);
@@ -346,7 +352,7 @@ async fn failed_revoke_leaves_transport_state_untouched() {
 
     let first = Envelope::new(agent_a, agent_b.clone(), MessageKind::Message, json!({}));
     pair.transport_a
-        .send_to(&pair.directory_a, &agent_b, first, Duration::from_secs(5))
+        .send_to(&agent_b, first, Duration::from_secs(5))
         .await
         .expect("initial send");
 
@@ -428,4 +434,52 @@ async fn close_peer_cancels_in_flight_dial_tokens() {
     // A subsequent dial installs a fresh, uncancelled token.
     let fresh = pair.transport_a.dial_token(&agent_b).await;
     assert!(!fresh.is_cancelled());
+}
+
+#[tokio::test]
+async fn oversized_send_fails_locally_without_retiring_healthy_connection() {
+    let pair = make_transport_pair().await;
+    let agent_a = AgentId::parse(pair.id_a.agent_id()).unwrap();
+    let agent_b = AgentId::parse(pair.id_b.agent_id()).unwrap();
+
+    // Establish a healthy slot and capture its ConnectionId.
+    let small = Envelope::new(
+        agent_a.clone(),
+        agent_b.clone(),
+        MessageKind::Message,
+        json!({"ok": true}),
+    );
+    pair.transport_a
+        .send_to(&agent_b, small, Duration::from_secs(5))
+        .await
+        .expect("initial send");
+    let before_id = pair
+        .transport_a
+        .connection_id(&agent_b)
+        .await
+        .expect("healthy slot");
+
+    // Sending an envelope exceeding MAX_MESSAGE_SIZE must fail locally before
+    // touching the connection registry — leaving the healthy slot intact.
+    let huge = Envelope::new(
+        agent_a,
+        agent_b.clone(),
+        MessageKind::Message,
+        json!({"pad": "x".repeat(70_000)}),
+    );
+    let err = pair
+        .transport_a
+        .send_to(&agent_b, huge, Duration::from_secs(5))
+        .await
+        .expect_err("oversized envelope must fail locally");
+    assert!(
+        format!("{:#}", err.inner).contains("exceeds maximum"),
+        "unexpected error: {:#}",
+        err.inner
+    );
+    assert_eq!(
+        pair.transport_a.connection_id(&agent_b).await,
+        Some(before_id),
+        "local wire-encoding failure must not retire a healthy QUIC slot"
+    );
 }

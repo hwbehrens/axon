@@ -405,11 +405,107 @@ async fn reconcile_clients_revokes_leases_and_pending_for_gone_clients() {
     assert_eq!(response.kind, MessageKind::Error);
 }
 
-// =========================================================================
-// Round-three review regressions: terminal-outcome tombstones and
-// replay-before-handler-lookup.
-// =========================================================================
+#[tokio::test]
+async fn timeout_delivers_raced_reply_even_after_completed_cache_eviction() {
+    let broker = RequestBroker::new(agent('a'));
+    broker.register(1, None).await.unwrap();
 
-// =========================================================================
-// Round-five review regressions: peer-scoped request correlation.
-// =========================================================================
+    let req = request();
+    let req_id = req.id;
+    let BeginRequest::Deliver(delivery) = broker.begin(req, REQUEST_TTL).await else {
+        panic!("delivery expected");
+    };
+
+    // Handler replies before await_response locks state, THEN >256 unrelated
+    // completions evict `req_id` from CompletedCache. Keeping `delivery.response`
+    // alive across the timeout ensures `try_recv()` delivers the reply instead
+    // of falling back to a bogus timeout error.
+    broker
+        .reply(1, req_id, MessageKind::Response, json!({"ok": 1}), None)
+        .await
+        .expect("handler reply succeeds");
+
+    for _ in 0..300 {
+        let filler = request();
+        let fid = filler.id;
+        let BeginRequest::Deliver(d) = broker.begin(filler, REQUEST_TTL).await else {
+            panic!("filler delivery");
+        };
+        broker
+            .reply(1, fid, MessageKind::Response, json!({}), None)
+            .await
+            .unwrap();
+        let _ = d.response.await;
+    }
+
+    let response = broker.await_response(delivery, Duration::ZERO).await;
+    assert_eq!(
+        response.kind,
+        MessageKind::Response,
+        "requester must receive the handler's accepted reply even after CompletedCache eviction"
+    );
+    assert_eq!(response.payload_value().unwrap()["ok"], json!(1));
+}
+
+#[test]
+fn send_ok_worst_case_overhead_matches_actual_encoded_frame() {
+    use crate::ipc::{DaemonReply, MAX_REQ_ID_BYTES, encode_reply_line};
+    let req = request();
+    let resp = Envelope::response_to(&req, agent('a'), MessageKind::Response, json!({"k": "v"}));
+    let env_len = serde_json::to_vec(&resp).unwrap().len();
+    let actual = encode_reply_line(&DaemonReply::SendOk {
+        ok: true,
+        msg_id: req.id,
+        req_id: Some("\u{0}".repeat(MAX_REQ_ID_BYTES)),
+        response: Some(resp),
+    })
+    .unwrap();
+    assert_eq!(
+        actual.len() + 1,
+        env_len + SEND_OK_WORST_CASE_OVERHEAD,
+        "constant overhead must match serialized DaemonReply::SendOk to the exact byte"
+    );
+}
+
+#[tokio::test]
+async fn reply_rejects_non_response_kinds_and_does_not_replay_closed_stream_reply() {
+    let broker = RequestBroker::new(agent('a'));
+    broker.register(1, None).await.unwrap();
+
+    let req = request();
+    let req_id = req.id;
+    let BeginRequest::Deliver(delivery) = broker.begin(req.clone(), REQUEST_TTL).await else {
+        panic!("delivery expected");
+    };
+
+    // Non-response kinds (Message/Request/Describe) must be rejected.
+    let err = broker
+        .reply(1, req_id, MessageKind::Message, json!({"ok": true}), None)
+        .await
+        .expect_err("non-response kind must be rejected");
+    assert_eq!(err, BrokerError::InvalidPayload);
+
+    // Drop the originating QUIC waiter before the handler replies: reply()
+    // returns RequestNotFound AND must NOT cache the rejected handler payload
+    // for a transport retry to replay as a success.
+    drop(delivery);
+    let err = broker
+        .reply(
+            1,
+            req_id,
+            MessageKind::Response,
+            json!({"secret": "must_not_replay"}),
+            None,
+        )
+        .await
+        .expect_err("closed stream must report RequestNotFound");
+    assert_eq!(err, BrokerError::RequestNotFound);
+
+    match broker.begin(req, REQUEST_TTL).await {
+        BeginRequest::Respond(replayed) => {
+            assert_eq!(replayed.kind, MessageKind::Error);
+            assert_eq!(replayed.payload_value().unwrap()["code"], "unhandled");
+        }
+        BeginRequest::Deliver(_) => panic!("closed stream request must tombstone an error"),
+    }
+}

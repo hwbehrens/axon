@@ -1,38 +1,21 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Write};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+#[path = "../common/mod.rs"]
+mod common;
+mod malformed_ipc;
+
+use common::axon_bin;
+
 const VALID_AGENT_ID: &str = "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const VALID_AGENT_ID_UPPER: &str = "ED25519.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-fn axon_bin() -> PathBuf {
-    if let Some(bin) = std::env::var_os("CARGO_BIN_EXE_axon") {
-        return PathBuf::from(bin);
-    }
-
-    let current = std::env::current_exe().expect("resolve current test executable");
-    let debug_dir = current
-        .parent()
-        .and_then(Path::parent)
-        .expect("resolve target debug dir");
-    let fallback = if cfg!(windows) {
-        debug_dir.join("axon.exe")
-    } else {
-        debug_dir.join("axon")
-    };
-    assert!(
-        fallback.exists(),
-        "failed to locate axon binary via CARGO_BIN_EXE_axon and fallback path {}",
-        fallback.display()
-    );
-    fallback
-}
 
 fn run_command(cmd: &mut Command) -> Output {
     cmd.output().expect("failed to execute axon binary")
@@ -209,8 +192,14 @@ fn notify_default_sends_literal_string_payload() {
 fn uppercase_agent_id_is_canonicalized_before_request() {
     let bin = axon_bin();
     let root = tempdir().expect("tempdir");
-    let Some(server) = require_socket_server(root.path(), json!({"ok": true, "msg_id": "x"}))
-    else {
+    let Some(server) = require_socket_server(
+        root.path(),
+        json!({
+            "ok": true,
+            "msg_id": "x",
+            "response": {"kind": "response", "payload": {"ok": true}}
+        }),
+    ) else {
         return;
     };
 

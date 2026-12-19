@@ -1,36 +1,45 @@
-pub(crate) mod command_handler;
+//! Daemon composition and startup/shutdown lifecycle.
+//!
+//! Startup follows the normative order in `spec/SPEC.md` §8 (DEC-027):
+//! state-root checks and single-instance lock -> config -> identity -> clock
+//! sanity -> peer directory -> IPC server -> QUIC transport -> discovery and
+//! event loop. Event routing and typed command scheduling live in
+//! `event_loop.rs`.
+
+mod candidates;
+mod commands;
+mod event_loop;
 mod handler_lifecycle;
 mod lockfile;
-mod who_can;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{info, warn};
 
-use command_handler::{Counters, DaemonContext, handle_command};
+use commands::enrollment::spawn_peer_edit_worker;
+use commands::{Counters, DaemonContext};
+use event_loop::{EventLoopBudgets, EventLoopChannels, EventLoopInputs};
+use handler_lifecycle::make_response_handler;
 use lockfile::DaemonLock;
+pub use lockfile::{
+    MAX_LOCK_PID_BYTES, path_refers_to_same_file, pid_is_alive, try_lock_exclusive,
+};
 
 use crate::config::{AxonPaths, Config};
-use crate::discovery::{DiscoveryEvent, run_mdns_discovery};
+use crate::discovery::{DiscoveryEvent, MdnsAdvertisement, run_mdns_discovery};
 use crate::identity::Identity;
-use crate::ipc::{DaemonReply, IpcErrorCode, IpcServer, IpcServerConfig};
-use crate::message::{AgentId, Envelope};
-use crate::peer_directory::{
-    OBSERVATION_STALE_TIMEOUT, ObservationId, ObservationSource, ObserveOutcome, PeerDirectory,
-    PeerObservation, PeerStore, PeerTrust,
-};
+use crate::ipc::{IpcServer, IpcServerConfig};
+use crate::manifest::ManifestCache;
+use crate::message::AgentId;
+use crate::peer_directory::{PeerDirectory, PeerStore};
 use crate::request_broker::RequestBroker;
-use crate::transport::{ConnectionManager, InboundReceiver, PairRequest};
-
-use handler_lifecycle::{make_response_handler, reconcile_after_lag, release_lease_if_client_gone};
+use crate::transport::{ConnectionManager, InboundReceiver, TransportConfig};
 
 const MAX_CONNECTIONS: usize = 128;
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -40,9 +49,11 @@ const INBOUND_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IPC_CLIENTS: usize = 64;
 const MAX_CLIENT_QUEUE: usize = 1024;
 const MAX_INFLIGHT_SENDS: usize = 256;
-const MAX_INFLIGHT_WHO_CAN: usize = 8; // parked/running who_can; overflow rejected (I8)
-// Untrusted candidate broadcasts are rate-limited to protect client queues (I13).
-const CANDIDATE_BROADCAST_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_INFLIGHT_WHO_CAN: usize = 8;
+
+/// Upper bound waiting for already-accepted peer edits to finish persisting
+/// and tearing down connections before releasing the daemon lock.
+const PEER_EDIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default)]
 pub struct DaemonOptions {
@@ -56,413 +67,265 @@ pub struct DaemonOptions {
 }
 
 pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
+    run_daemon_inner(
+        opts,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_daemon_with_save_pause(
+    opts: DaemonOptions,
+    save_pause: Arc<crate::peer_directory::SavePause>,
+) -> Result<()> {
+    run_daemon_inner(opts, Some(save_pause)).await
+}
+
+struct ShutdownState {
+    cancel: CancellationToken,
+    peer_edit_worker: tokio::task::JoinHandle<()>,
+    directory: PeerDirectory,
+    transport: ConnectionManager,
+    send_tasks: JoinSet<()>,
+    tasks: JoinSet<Result<()>>,
+    ipc: IpcServer,
+    daemon_lock: DaemonLock,
+}
+
+async fn run_daemon_inner(
+    opts: DaemonOptions,
+    #[cfg(test)] save_pause: Option<Arc<crate::peer_directory::SavePause>>,
+) -> Result<()> {
     let paths = match opts.axon_root {
         Some(ref root) => AxonPaths::from_root(root.clone()),
         None => AxonPaths::discover()?,
     };
     paths.ensure_root_exists()?;
     paths.reject_legacy_peer_state()?;
-    let mut daemon_lock = DaemonLock::acquire(&paths.daemon_lock)?;
+    let daemon_lock = DaemonLock::acquire(&paths.daemon_lock)?;
     let config = Config::load(&paths.config).await?;
     let port = config.effective_port(opts.port);
     let identity = Identity::load_or_generate(&paths)?;
     let local_agent_id = AgentId::parse(identity.agent_id())?;
-
     if crate::message::now_millis() == 0 {
         anyhow::bail!("system clock appears invalid; configure system time before starting AXON");
     }
-    let cancel = opts.cancel.unwrap_or_default();
-    let start = Instant::now();
-    let counters = Arc::new(Counters::default());
-    let directory =
-        PeerDirectory::load(local_agent_id.clone(), PeerStore::new(paths.peers.clone())).await?;
 
+    let cancel = opts.cancel.clone().unwrap_or_default();
+    let start = Instant::now();
+    let directory = load_directory(
+        &paths,
+        local_agent_id.clone(),
+        #[cfg(test)]
+        save_pause,
+    )
+    .await?;
+    let (ipc, command_rx) = bind_ipc(&paths, &identity, &config, start).await?;
+    let broker = RequestBroker::new(local_agent_id.clone());
+    let transport = bind_transport(port, &identity, &cancel, &ipc, &broker, &directory).await?;
+
+    let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
+    info!(agent_id = %local_agent_id, port = bound_port, "starting AXON daemon");
+
+    let (discovery_rx, mut tasks) = spawn_background_tasks(
+        &opts,
+        &local_agent_id,
+        &identity,
+        bound_port,
+        cancel.clone(),
+    );
+    let ctx = DaemonContext {
+        ipc: ipc.clone(),
+        directory: directory.clone(),
+        transport: transport.clone(),
+        broker,
+        local_agent_id,
+        counters: Arc::new(Counters::default()),
+        start,
+        manifest_cache: ManifestCache::new(),
+        who_can_gate: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    let (peer_edit_tx, peer_edit_done_rx, peer_edit_worker) = spawn_peer_edit_worker(ctx.clone());
+    let inputs = EventLoopInputs {
+        ctx,
+        cancel: cancel.clone(),
+        channels: EventLoopChannels {
+            command_rx,
+            inbound_rx: subscribe_inbound_counted(&transport),
+            pair_request_rx: transport.subscribe_pair_requests(),
+            disconnect_rx: ipc.subscribe_disconnects(),
+            discovery_rx,
+            peer_edit_tx,
+            peer_edit_done_rx,
+        },
+        budgets: EventLoopBudgets {
+            send_budget: Arc::new(Semaphore::new(
+                opts.max_inflight_sends.unwrap_or(MAX_INFLIGHT_SENDS),
+            )),
+            who_can_budget: Arc::new(Semaphore::new(MAX_INFLIGHT_WHO_CAN)),
+        },
+    };
+
+    let send_tasks = event_loop::run(inputs, &mut tasks).await;
+    shutdown_daemon(ShutdownState {
+        cancel,
+        peer_edit_worker,
+        directory,
+        transport,
+        send_tasks,
+        tasks,
+        ipc,
+        daemon_lock,
+    })
+    .await
+}
+
+async fn load_directory(
+    paths: &AxonPaths,
+    local_agent_id: AgentId,
+    #[cfg(test)] save_pause: Option<Arc<crate::peer_directory::SavePause>>,
+) -> Result<PeerDirectory> {
+    #[cfg(test)]
+    let store = match save_pause {
+        Some(pause) => PeerStore::with_save_pause(paths.peers.clone(), pause),
+        None => PeerStore::new(paths.peers.clone()),
+    };
+    #[cfg(not(test))]
+    let store = PeerStore::new(paths.peers.clone());
+    PeerDirectory::load(local_agent_id, store).await
+}
+
+async fn bind_ipc(
+    paths: &AxonPaths,
+    identity: &Identity,
+    config: &Config,
+    start: Instant,
+) -> Result<(IpcServer, mpsc::Receiver<crate::ipc::CommandEvent>)> {
     let ipc_config = IpcServerConfig {
-        agent_id: local_agent_id.to_string(),
+        agent_id: identity.agent_id().to_string(),
         public_key: identity.public_key_base64().to_string(),
         name: config.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         max_client_queue: MAX_CLIENT_QUEUE,
         uptime_secs: Arc::new(move || start.elapsed().as_secs()),
     };
-    let (ipc, mut command_rx) =
-        IpcServer::bind(paths.socket.clone(), MAX_IPC_CLIENTS, ipc_config).await?;
-    let broker = RequestBroker::new(local_agent_id.clone());
-    let response_handler = make_response_handler(ipc.clone(), broker.clone());
+    IpcServer::bind(paths.socket.clone(), MAX_IPC_CLIENTS, ipc_config).await
+}
 
+async fn bind_transport(
+    port: u16,
+    identity: &Identity,
+    cancel: &CancellationToken,
+    ipc: &IpcServer,
+    broker: &RequestBroker,
+    directory: &PeerDirectory,
+) -> Result<ConnectionManager> {
+    let response_handler = make_response_handler(ipc.clone(), broker.clone());
     let bind_addr = format!("0.0.0.0:{port}")
         .parse()
         .context("invalid QUIC bind address")?;
-    let transport = match ConnectionManager::bind_cancellable(
-        bind_addr,
-        &identity,
-        cancel.clone(),
-        MAX_CONNECTIONS,
-        KEEPALIVE,
-        IDLE_TIMEOUT,
-        Some(response_handler),
-        INBOUND_READ_TIMEOUT,
-        directory.clone(),
-    )
-    .await
+    let config = TransportConfig {
+        cancel: cancel.clone(),
+        max_connections: MAX_CONNECTIONS,
+        keepalive: KEEPALIVE,
+        idle_timeout: IDLE_TIMEOUT,
+        response_handler: Some(response_handler),
+        inbound_read_timeout: INBOUND_READ_TIMEOUT,
+    };
+    match ConnectionManager::bind_cancellable(bind_addr, identity, directory.clone(), config).await
     {
-        Ok(transport) => transport,
+        Ok(transport) => Ok(transport),
         Err(error) => {
             if let Err(cleanup_error) = ipc.shutdown().await {
                 warn!(error = %cleanup_error, "failed cleaning IPC after transport startup error");
             }
-            return Err(error);
+            Err(error)
         }
-    };
+    }
+}
 
-    // Advertise the bound port, not `--port 0` (nit).
-    let bound_port = transport.local_addr().map_or(port, |addr| addr.port());
-    info!(agent_id = %local_agent_id, port = bound_port, "starting AXON daemon");
-
-    let mut inbound_rx = subscribe_inbound_counted(&transport);
-    let mut pair_request_rx = transport.subscribe_pair_requests();
-    let mut disconnect_rx = ipc.subscribe_disconnects();
-    let (discovery_tx, mut discovery_rx) = mpsc::channel(256);
+fn spawn_background_tasks(
+    opts: &DaemonOptions,
+    local_agent_id: &AgentId,
+    identity: &Identity,
+    bound_port: u16,
+    cancel: CancellationToken,
+) -> (mpsc::Receiver<DiscoveryEvent>, JoinSet<Result<()>>) {
+    let (discovery_tx, discovery_rx) = mpsc::channel(256);
     let mut tasks = JoinSet::new();
-    let mut send_tasks = JoinSet::new();
     tasks.spawn(wait_for_shutdown_signal(cancel.clone()));
     if !opts.disable_mdns {
-        let discovery_cancel = cancel.clone();
-        let advertised_id = local_agent_id.clone();
-        let advertised_key = identity.public_key_base64().to_string();
-        tasks.spawn(async move {
-            run_mdns_discovery(
-                advertised_id,
-                advertised_key,
-                bound_port,
-                discovery_tx,
-                discovery_cancel,
-            )
-            .await
-        });
+        let advertisement = MdnsAdvertisement {
+            agent_id: local_agent_id.clone(),
+            pubkey: identity.public_key_base64().to_string(),
+            port: bound_port,
+        };
+        tasks.spawn(run_mdns_discovery(advertisement, discovery_tx, cancel));
     }
+    (discovery_rx, tasks)
+}
 
-    let mut stale_interval = tokio::time::interval(Duration::from_secs(5));
-    let mut reconnect_interval = tokio::time::interval(Duration::from_secs(1));
-    let who_can_budget = Arc::new(Semaphore::new(MAX_INFLIGHT_WHO_CAN));
-    let mut discovery_open = true;
-    let mut candidate_broadcast = CandidateBroadcast::default();
-    let ctx = DaemonContext {
-        ipc: ipc.clone(),
-        directory: directory.clone(),
-        transport: transport.clone(),
-        broker: broker.clone(),
-        local_agent_id: local_agent_id.clone(),
-        counters: counters.clone(),
-        inflight_sends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        max_inflight_sends: opts.max_inflight_sends.unwrap_or(MAX_INFLIGHT_SENDS),
-        start,
-        manifest_cache: crate::manifest::ManifestCache::new(),
-        who_can_gate: Arc::new(tokio::sync::Mutex::new(())),
-    };
-
-    loop {
-        // Candidate-broadcast flush deadline; guarded while queue is empty (I13).
-        let flush_at = candidate_broadcast.window.unwrap_or_else(Instant::now);
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!("shutdown signal received");
-                break;
-            }
-            maybe_command = command_rx.recv() => {
-                let Some(command) = maybe_command else { break };
-                let cmd = command.command.cmd_name();
-                let client_id = command.client_id;
-                // `who_can` awaits network work on the task set; budgeted below (I8).
-                let permit = if cmd == "who_can" {
-                    match reserve_who_can(
-                        &who_can_budget,
-                        command.command.req_id().map(str::to_string),
-                    ) {
-                        Ok(permit) => Some(permit),
-                        Err(reply) => {
-                            if let Err(err) = ipc.send_reply(client_id, &reply).await {
-                                warn!(error = %err, "failed sending who_can capacity rejection");
-                            }
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                if cmd == "send" || permit.is_some() {
-                    let command_ctx = ctx.clone();
-                    send_tasks.spawn(async move {
-                        let _permit = permit;
-                        handle_command(command, &command_ctx).await
-                    });
-                } else if cmd != "who_can" {
-                    if let Err(err) = handle_command(command, &ctx).await {
-                        error!(error = %err, "failed handling IPC command");
-                    }
-                    if cmd == "serve" {
-                        release_lease_if_client_gone(&ipc, &broker, client_id).await;
-                    }
-                }
-            }
-            completed = send_tasks.join_next(), if !send_tasks.is_empty() => {
-                match completed {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(err))) => warn!(error = %err, "IPC send task failed"),
-                    Some(Err(err)) => warn!(error = %err, "IPC send task panicked"),
-                    None => {}
-                }
-            }
-            inbound = inbound_rx.recv() => match inbound {
-                Ok(envelope) => handle_inbound(&ipc, &counters, &envelope).await,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                    // Counted subscription: report the cumulative total (I16, R2).
-                    warn!(
-                        count,
-                        dropped = transport.inbound_gap_count(),
-                        "inbound transport event gap; clients may have missed events"
-                    );
-                    reconcile_after_lag(&ipc, &broker).await;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
-            pair_request = pair_request_rx.recv() => match pair_request {
-                Ok(request) => {
-                    handle_pair_request(&directory, &ipc, request, &mut candidate_broadcast).await
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                    warn!(count, "daemon lagged behind rejected handshake observations");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
-            event = discovery_rx.recv(), if discovery_open => match event {
-                Some(DiscoveryEvent::Observed(observation)) => {
-                    observe_and_publish(&directory, &ipc, observation, &mut candidate_broadcast)
-                        .await
-                }
-                Some(DiscoveryEvent::Lost(id)) => directory.remove_observation(&id).await,
-                // Closed is ready-forever and would spin; degraded, not fatal (I10).
-                None => {
-                    warn!("discovery event channel closed; continuing without discovery");
-                    discovery_open = false;
-                }
-            },
-            disconnected = disconnect_rx.recv() => match disconnected {
-                Ok(client_id) => broker.disconnect(client_id).await,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                    // Lagged deliveries lose specific client ids; reconcile
-                    // lease and pending-request state against live clients so
-                    // a disconnected handler cannot retain its lease.
-                    warn!(count, "IPC disconnect notifications lagged; reconciling");
-                    reconcile_after_lag(&ipc, &broker).await;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
-            _ = tokio::time::sleep_until(flush_at.into()), if !candidate_broadcast.pending.is_empty() => {
-                let queued = std::mem::take(&mut candidate_broadcast.pending);
-                flush_candidates(&ipc, queued.into_values()).await;
-            }
-            _ = stale_interval.tick() => {
-                let removed = directory
-                    .expire_observations(Instant::now(), OBSERVATION_STALE_TIMEOUT)
-                    .await;
-                if !removed.is_empty() {
-                    debug!(count = removed.len(), "expired stale peer candidates");
-                }
-            }
-            _ = reconnect_interval.tick() => {
-                transport.maintain(&directory).await;
-            }
-            completed = tasks.join_next(), if !tasks.is_empty() => {
-                match completed {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(err))) => warn!(error = %err, "daemon background task stopped"),
-                    Some(Err(err)) => warn!(error = %err, "daemon background task panicked"),
-                    None => {}
-                }
-            }
-        }
-    }
-
+async fn shutdown_daemon(mut state: ShutdownState) -> Result<()> {
     info!("shutting down AXON daemon");
-    cancel.cancel();
-    transport.close_all().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while send_tasks.join_next().await.is_some() {}
-    })
-    .await;
-    send_tasks.abort_all();
-    while send_tasks.join_next().await.is_some() {}
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    let cleanup_result = ipc.shutdown().await;
-    if let Err(err) = daemon_lock.release() {
-        warn!(error = %err, "failed to remove daemon lock file");
+    state.cancel.cancel();
+
+    let edit_drain_error = drain_peer_edit_worker(&mut state.peer_edit_worker).await;
+    let saves_drained = state
+        .directory
+        .wait_pending_saves(Duration::from_secs(1))
+        .await;
+
+    state.transport.close_all().await;
+    drain_join_set(&mut state.send_tasks, Duration::from_secs(2)).await;
+    drain_join_set(&mut state.tasks, Duration::from_secs(2)).await;
+    let cleanup_result = state.ipc.shutdown().await;
+    if saves_drained {
+        if let Err(err) = state.daemon_lock.release() {
+            warn!(error = %err, "failed to remove daemon lock file");
+        }
+    } else {
+        warn!(
+            "a peer-store save is still in flight during shutdown; keeping daemon.pid flock held until process exit"
+        );
+        std::mem::forget(state.daemon_lock);
     }
     cleanup_result?;
+    if let Some(err) = edit_drain_error {
+        return Err(err);
+    }
     info!("shutdown complete");
     Ok(())
 }
 
-async fn handle_inbound(ipc: &IpcServer, counters: &Counters, envelope: &Envelope) {
-    counters.received.fetch_add(1, Ordering::Relaxed);
-    let from = envelope.from.as_ref().map_or("unknown", AgentId::as_str);
-    let kind = truncate(envelope.kind.as_str(), 64);
-    info!(msg_id = %envelope.id, from, kind = %kind, "message received");
-    let raw = envelope.payload.get();
-    debug!(msg_id = %envelope.id, payload = %truncate(raw, 256), "message payload preview");
-    trace!(msg_id = %envelope.id, payload = raw, "message payload");
-    if let Err(err) = ipc.broadcast_inbound(envelope).await {
-        warn!(error = %err, "failed broadcasting inbound message to IPC clients");
-    }
-}
-
-async fn handle_pair_request(
-    directory: &PeerDirectory,
-    ipc: &IpcServer,
-    request: PairRequest,
-    candidate_broadcast: &mut CandidateBroadcast,
-) {
-    let result = (|| -> Result<PeerObservation> {
-        let agent_id = AgentId::parse(&request.agent_id)?;
-        let endpoint = request.addr.as_deref().and_then(|addr| addr.parse().ok());
-        let id = ObservationId::new(format!(
-            "handshake:{}:{}",
-            agent_id,
-            request.addr.as_deref().unwrap_or("unknown")
-        ))?;
-        PeerObservation::new(
-            id,
-            agent_id,
-            &request.pubkey,
-            endpoint,
-            None,
-            ObservationSource::Handshake,
-        )
-    })();
-    match result {
-        Ok(observation) => {
-            observe_and_publish(directory, ipc, observation, candidate_broadcast).await
+async fn drain_peer_edit_worker(worker: &mut tokio::task::JoinHandle<()>) -> Option<anyhow::Error> {
+    match tokio::time::timeout(PEER_EDIT_SHUTDOWN_TIMEOUT, &mut *worker).await {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => {
+            warn!(error = %err, "peer-edit worker panicked during shutdown");
+            Some(anyhow::anyhow!("peer-edit worker panicked: {err}"))
         }
-        Err(err) => warn!(error = %err, "rejected invalid handshake candidate"),
-    }
-}
-
-async fn observe_and_publish(
-    directory: &PeerDirectory,
-    ipc: &IpcServer,
-    observation: PeerObservation,
-    candidate_broadcast: &mut CandidateBroadcast,
-) {
-    let agent_id = observation.identity.agent_id().clone();
-    let source = match observation.source {
-        ObservationSource::Mdns => "mdns",
-        ObservationSource::Handshake => "handshake",
-    };
-    let outcome = directory.observe(observation).await;
-    match outcome {
-        ObserveOutcome::CandidateAdded | ObserveOutcome::CandidateRefreshed => {
-            // Untrusted candidates share client queues; coalesce bursts (I13).
-            if let Some(peer) = directory.list().await.into_iter().find(|peer| {
-                peer.trust == PeerTrust::Candidate && peer.identity.agent_id() == &agent_id
-            }) {
-                let candidate = (
-                    peer.identity.agent_id().clone(),
-                    peer.identity.public_key().to_string(),
-                    peer.observed_endpoints
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                    source,
-                );
-                if candidate_broadcast.enqueue(candidate, Instant::now()) {
-                    let queued = std::mem::take(&mut candidate_broadcast.pending);
-                    flush_candidates(ipc, queued.into_values()).await;
-                }
-            }
-        }
-        ObserveOutcome::IdentityConflict => {
-            warn!(peer = %agent_id, "rejected conflicting peer identity observation");
-        }
-        ObserveOutcome::LocatorConflict => {
-            warn!(peer = %agent_id, "quarantined conflicting peer locator observation");
-        }
-        ObserveOutcome::CapacityReached => {
-            warn!(peer = %agent_id, "peer observation capacity reached");
-        }
-        ObserveOutcome::IgnoredSelf | ObserveOutcome::EnrolledPeerRefreshed => {}
-    }
-}
-
-/// Reserve a `who_can` slot or return typed backpressure (I8).
-fn reserve_who_can(
-    budget: &Arc<Semaphore>,
-    req_id: Option<String>,
-) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, Box<DaemonReply>> {
-    budget.clone().try_acquire_owned().map_err(|_| {
-        Box::new(DaemonReply::Error {
-            ok: false,
-            error: IpcErrorCode::SendCapacityExceeded,
-            message: "too many concurrent who_can queries; retry shortly".to_string(),
-            req_id,
-        })
-    })
-}
-
-/// Queued candidate state: agent ID, public key, observed locators, source.
-type PendingCandidate = (AgentId, String, Vec<String>, &'static str);
-
-/// Rate-limited candidate-broadcast queue (I13): observations inside a rate
-/// window are queued (keyed by Agent ID, latest state per candidate) instead
-/// of dropped, and the whole queue is released when the window opens, so an
-/// mDNS refresh burst delays later candidates but never starves them.
-#[derive(Default)]
-struct CandidateBroadcast {
-    window: Option<Instant>,
-    pending: BTreeMap<AgentId, PendingCandidate>,
-}
-
-impl CandidateBroadcast {
-    /// Queue the latest state; `true` means the window is open and the queue
-    /// must be released now.
-    fn enqueue(&mut self, candidate: PendingCandidate, now: Instant) -> bool {
-        self.pending.insert(candidate.0.clone(), candidate);
-        if self.window.is_some_and(|closes| now < closes) {
-            return false;
-        }
-        self.window = Some(now + CANDIDATE_BROADCAST_INTERVAL);
-        true
-    }
-}
-
-/// Broadcast every queued candidate; the next observation reopens the window.
-async fn flush_candidates(ipc: &IpcServer, candidates: impl Iterator<Item = PendingCandidate>) {
-    for (agent_id, public_key, locators, source) in candidates {
-        if let Err(err) = ipc
-            .broadcast_peer_candidate(agent_id.as_str(), &public_key, locators, source)
-            .await
-        {
-            warn!(error = %err, "failed broadcasting peer candidate");
+        Err(_) => {
+            warn!("timed out draining in-flight peer edits during shutdown; aborting worker");
+            worker.abort();
+            let _ = worker.await;
+            Some(anyhow::anyhow!(
+                "timed out draining in-flight peer edits during shutdown"
+            ))
         }
     }
 }
 
-/// Subscribe with inbound gap accounting so lagged evictions are visible (R2).
+async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, async { while set.join_next().await.is_some() {} }).await;
+    set.abort_all();
+    while set.join_next().await.is_some() {}
+}
+
+/// Subscribe with inbound gap accounting so lagged evictions are visible.
 fn subscribe_inbound_counted(transport: &ConnectionManager) -> InboundReceiver {
     transport.subscribe_inbound_counted()
-}
-
-fn truncate(input: &str, max: usize) -> String {
-    if input.len() <= max {
-        input.to_string()
-    } else {
-        let boundary = input.floor_char_boundary(max);
-        format!("{}…", &input[..boundary])
-    }
 }
 
 #[cfg(unix)]
@@ -492,3 +355,7 @@ async fn wait_for_shutdown_signal(cancel: CancellationToken) -> Result<()> {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "persistence_scheduling_tests.rs"]
+mod persistence_scheduling_tests;

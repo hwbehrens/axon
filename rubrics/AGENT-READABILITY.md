@@ -42,7 +42,7 @@ Verify that an agent can understand and modify code without exhausting its conte
 
 **Check:**
 
-- Rust source files respect the stated line limit (≤ 500 lines); files approaching the limit are proactively split.
+- Rust source files respect the 1,000-line CI monolith guardrail and split by responsibility rather than artificial line caps.
 - Key logic lives in shallow module trees; average path depth is reasonable and predictable.
 - Boilerplate is minimized; repetitive patterns are abstracted or isolated from core logic.
 - Large artifacts (binaries, generated code, data blobs) are segregated under clearly non-normative or ignored directories.
@@ -96,7 +96,7 @@ Verify that irrelevant or stale content does not waste agent attention.
 **Check:**
 
 - No orphaned modules or dead code that appears active; deprecated code is archived or removed.
-- `cargo clippy -D warnings` is enforced; unused imports and warnings are uncommon.
+- `cargo clippy --all-targets --all-features -- -D warnings` is enforced; unused imports and warnings are absent.
 - TODOs and FIXMEs have owners, dates, or issue IDs; open questions are centralized in `docs/open-questions.md` rather than scattered in code.
 - Stale or abandoned directories are documented as non-normative or removed.
 - No duplicated guidance across docs/specs; where summaries exist, they are cross-linked and consistent.

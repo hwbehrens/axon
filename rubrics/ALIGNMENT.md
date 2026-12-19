@@ -58,7 +58,7 @@ The repository is built by and for LLM agents. Changes should make the codebase 
 - **Naming is semantic and explicit**
   - Fields/vars use full meaning (`question`, `report_back`, `buffer_ttl_secs`), not abbreviations.
 - **Structure supports single-pass reading**
-  - Rust files remain <= 500 lines; modules split cleanly.
+  - Rust files remain under the 1,000-line CI monolith guardrail; modules split cleanly by responsibility.
   - Logic stays where `AGENTS.md` / `CONTRIBUTING.md` says it belongs.
 - **Patterns are consistent**
   - Stream usage and message flow follow spec-defined patterns; no ad hoc special paths.

@@ -1,7 +1,7 @@
 use serde_json::json;
 
-use super::super::tests::{REQUEST_TTL, agent, request};
-use super::super::*;
+use super::tests::{REQUEST_TTL, agent, request};
+use super::*;
 use std::sync::Arc;
 
 fn describe_request() -> Arc<Envelope> {

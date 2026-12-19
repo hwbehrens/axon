@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -102,7 +102,7 @@ impl DaemonLock {
             // while the file names a live process that is not this one; a
             // genuinely stale record (dead, or recycled to a dead PID) is
             // still replaced as before. The flock remains the authority.
-            if let Some(pid) = read_lock_pid(&path)
+            if let Some(pid) = read_lock_pid_from_file(&file, &path)
                 && pid != std::process::id()
                 && pid_is_alive(pid)
             {
@@ -137,13 +137,15 @@ impl DaemonLock {
         if self.released {
             return Ok(());
         }
-        // The flock is still held here, but the path can be swapped between
-        // an ownership check and an unlink (a cleanup script or a successor
-        // racing the release), which could delete a lock file this process
-        // does not own. So capture the current entry under a private name
-        // first — the rename is atomic — decide on the captured inode, and
-        // only ever unlink that private name. A captured successor file is
-        // put back under its original path instead of being severed.
+        // If another process has already replaced `daemon.pid` with a newer
+        // inode, do not touch or rename the successor's live lock path.
+        if !path_refers_to_same_file(&self.file, &self.path) {
+            self.released = true;
+            return Ok(());
+        }
+        // Atomically capture the lock entry under a private name before
+        // deciding whether to unlink, guarding the narrow TOCTOU window where
+        // a successor replaces `daemon.pid` between the check above and rename.
         let Some(captured) = self.capture_entry()? else {
             self.released = true;
             return Ok(());
@@ -227,7 +229,10 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn pid_is_alive(pid: u32) -> bool {
+/// Probe whether a Unix PID currently refers to a live process via
+/// `kill(pid, 0)`. Shared by the daemon startup backstop and `axon doctor`
+/// while each retains its own policy.
+pub fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
@@ -292,7 +297,9 @@ fn reject_non_regular_lock_path(path: &Path) -> Result<()> {
     }
 }
 
-fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
+/// Attempt a non-blocking exclusive `flock(2)` on `file`. Returns
+/// `ErrorKind::WouldBlock` when another process holds the lock.
+pub fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
     // SAFETY: flock(2) operates only on the descriptor owned by `file`;
     // LOCK_NB keeps it non-blocking. The kernel releases the lock when the
     // descriptor closes, so a crashed daemon cannot strand it.
@@ -303,7 +310,9 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
     Err(std::io::Error::last_os_error())
 }
 
-fn path_refers_to_same_file(file: &File, path: &Path) -> bool {
+/// True when `path` currently resolves (without following symlinks) to the
+/// same `(dev, ino)` inode as the open descriptor `file`.
+pub fn path_refers_to_same_file(file: &File, path: &Path) -> bool {
     let Ok(fd_meta) = file.metadata() else {
         return false;
     };
@@ -332,9 +341,37 @@ fn publish_pid(file: &File, path: &Path) -> Result<()> {
         .with_context(|| format!("failed to sync daemon lock file: {}", path.display()))
 }
 
+/// Maximum bytes read from `daemon.pid` when inspecting the diagnostic PID line.
+pub const MAX_LOCK_PID_BYTES: u64 = 64;
+
+fn read_lock_pid_from_file(mut file: &File, path: &Path) -> Option<u32> {
+    if let Err(err) = file.seek(SeekFrom::Start(0)) {
+        warn!(
+            error = %err,
+            path = %path.display(),
+            "failed seeking daemon lock file"
+        );
+        return None;
+    }
+    let mut raw = String::new();
+    if let Err(err) = file.take(MAX_LOCK_PID_BYTES).read_to_string(&mut raw) {
+        warn!(
+            error = %err,
+            path = %path.display(),
+            "failed reading daemon lock file"
+        );
+        return None;
+    }
+    parse_lock_pid(&raw, path)
+}
+
 fn read_lock_pid(path: &Path) -> Option<u32> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(err) => {
             warn!(
                 error = %err,
@@ -344,7 +381,10 @@ fn read_lock_pid(path: &Path) -> Option<u32> {
             return None;
         }
     };
+    read_lock_pid_from_file(&file, path)
+}
 
+fn parse_lock_pid(raw: &str, path: &Path) -> Option<u32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

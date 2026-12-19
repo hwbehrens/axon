@@ -1,11 +1,10 @@
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, anyhow};
 use axon::config::{AxonPaths, PersistedConfig, load_persisted_config, save_persisted_config};
 use axon::peer_directory::PeerLocator;
 use clap::{ArgGroup, Args, ValueEnum};
 use serde_json::{Map, Value, json};
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ConfigKey {
@@ -102,39 +101,34 @@ fn parse_action(args: &ConfigArgs) -> Result<ConfigAction> {
     if args.json && !args.list {
         anyhow::bail!("--json is only supported with --list");
     }
-
-    if args.list {
-        if args.unset.is_some() || args.edit || args.key.is_some() || args.value.is_some() {
-            anyhow::bail!("--list cannot be combined with positional args or other modes");
+    let has_positionals = args.key.is_some() || args.value.is_some();
+    match (args.list, args.unset, args.edit, has_positionals) {
+        (true, None, false, false) => Ok(ConfigAction::List),
+        (true, _, _, _) => {
+            anyhow::bail!("--list cannot be combined with positional args or other modes")
         }
-        return Ok(ConfigAction::List);
-    }
-
-    if let Some(key) = args.unset {
-        if args.edit || args.key.is_some() || args.value.is_some() {
-            anyhow::bail!("--unset cannot be combined with positional args or --edit");
+        (false, Some(key), false, false) => Ok(ConfigAction::Unset(key)),
+        (false, Some(_), _, _) => {
+            anyhow::bail!("--unset cannot be combined with positional args or --edit")
         }
-        return Ok(ConfigAction::Unset(key));
-    }
-
-    if args.edit {
-        if args.key.is_some() || args.value.is_some() {
-            anyhow::bail!("--edit cannot be combined with positional args");
+        (false, None, true, false) => Ok(ConfigAction::Edit),
+        (false, None, true, true) => {
+            anyhow::bail!("--edit cannot be combined with positional args")
         }
-        return Ok(ConfigAction::Edit);
+        (false, None, false, _) => parse_positional_action(args.key, args.value.clone()),
     }
+}
 
-    let Some(key) = args.key else {
+fn parse_positional_action(key: Option<ConfigKey>, value: Option<String>) -> Result<ConfigAction> {
+    let Some(key) = key else {
         anyhow::bail!(
             "missing config key. Use `axon config --list`, `axon config --unset <KEY>`, `axon config --edit`, or `axon config <KEY> [VALUE]`"
         );
     };
-
-    if let Some(value) = args.value.clone() {
-        return Ok(ConfigAction::Set(key, value));
-    }
-
-    Ok(ConfigAction::Get(key))
+    Ok(match value {
+        Some(value) => ConfigAction::Set(key, value),
+        None => ConfigAction::Get(key),
+    })
 }
 
 fn key_display_name(key: ConfigKey) -> &'static str {
@@ -226,8 +220,7 @@ async fn ensure_config_file(paths: &AxonPaths) -> Result<()> {
     if let Some(parent) = paths.config.parent()
         && !parent.exists()
     {
-        tokio::fs::create_dir_all(parent)
-            .await
+        std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory: {}", parent.display()))?;
     }
 
@@ -254,7 +247,7 @@ async fn open_in_editor(config_path: &std::path::Path) -> Result<()> {
     command.args(parts);
     command.arg(config_path);
 
-    let status = command.status().await.context("failed to run $EDITOR")?;
+    let status = command.status().context("failed to run $EDITOR")?;
     if !status.success() {
         anyhow::bail!("editor exited with status {status}");
     }

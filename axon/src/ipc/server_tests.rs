@@ -251,13 +251,6 @@ async fn oversized_request_event_fails_delivery_explicitly() {
         "an oversized event must be classified TooLarge so the daemon keeps \
          a live handler's lease: {typed:?}"
     );
-    // The historical `anyhow::Result` entry point stays source-compatible.
-    let result = server.send_request_event(1, &huge_request).await;
-    assert!(
-        result.is_err(),
-        "oversized handler delivery must fail so the broker sends the \
-         remote requester one terminal error response"
-    );
     assert!(rx.try_recv().is_err(), "nothing may be delivered");
 }
 

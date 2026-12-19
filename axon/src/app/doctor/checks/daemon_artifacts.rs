@@ -16,13 +16,15 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use axon::config::AxonPaths;
+use axon::daemon::{
+    MAX_LOCK_PID_BYTES, path_refers_to_same_file, pid_is_alive, try_lock_exclusive,
+};
 
 use crate::app::doctor::{DoctorArgs, DoctorReport};
 
@@ -31,11 +33,27 @@ pub(in crate::app::doctor) fn check_daemon_artifacts(
     args: &DoctorArgs,
     report: &mut DoctorReport,
 ) -> Result<()> {
-    let lock_path = &paths.daemon_lock;
-    let lock_state = inspect_daemon_lock(lock_path)?;
-    let daemon_running = matches!(&lock_state, DaemonLockState::Held { .. });
-    let live_backstop = matches!(&lock_state, DaemonLockState::LiveBackstop { .. });
+    let lock_state = inspect_daemon_lock(&paths.daemon_lock)?;
+    let socket_ctx = SocketCheckContext {
+        daemon_running: matches!(&lock_state, DaemonLockState::Held { .. }),
+        live_backstop: matches!(&lock_state, DaemonLockState::LiveBackstop { .. }),
+    };
+    report_lock_state(&paths.daemon_lock, lock_state, args, report)?;
+    check_ipc_socket(&paths.socket, socket_ctx, args, report)
+}
 
+#[derive(Clone, Copy)]
+struct SocketCheckContext {
+    daemon_running: bool,
+    live_backstop: bool,
+}
+
+fn report_lock_state(
+    lock_path: &Path,
+    lock_state: DaemonLockState,
+    args: &DoctorArgs,
+    report: &mut DoctorReport,
+) -> Result<()> {
     match lock_state {
         DaemonLockState::Missing => report.add_check(
             "daemon_pid",
@@ -65,57 +83,61 @@ pub(in crate::app::doctor) fn check_daemon_artifacts(
                 lock_path.display()
             ),
         ),
-        DaemonLockState::Stale(stale) => {
-            if args.fix {
-                remove_stale_lock(lock_path, &stale)?;
-                report.add_fix(
-                    "daemon_pid_cleanup",
-                    format!("removed stale daemon.pid ({})", stale.detail),
-                );
-                report.add_check(
-                    "daemon_pid",
-                    true,
-                    true,
-                    "removed stale daemon.pid".to_string(),
-                );
-            } else {
-                report.add_check(
-                    "daemon_pid",
-                    false,
-                    true,
-                    format!(
-                        "stale daemon.pid ({}): no process holds the lock",
-                        stale.detail
-                    ),
-                );
-            }
-        }
+        DaemonLockState::Stale(stale) => report_stale_lock(lock_path, &stale, args, report)?,
     }
+    Ok(())
+}
 
-    if !paths.socket.exists() {
-        if daemon_running {
-            report.add_check(
-                "ipc_socket",
-                false,
-                false,
-                format!(
-                    "daemon appears running but socket is missing: {}",
-                    paths.socket.display()
-                ),
-            );
-        } else {
-            report.add_check(
-                "ipc_socket",
-                true,
-                false,
-                format!("socket not present ({})", paths.socket.display()),
-            );
-        }
-        return Ok(());
+fn report_stale_lock(
+    lock_path: &Path,
+    stale: &StaleLock,
+    args: &DoctorArgs,
+    report: &mut DoctorReport,
+) -> Result<()> {
+    if args.fix {
+        remove_stale_lock(lock_path, stale)?;
+        report.add_fix(
+            "daemon_pid_cleanup",
+            format!("removed stale daemon.pid ({})", stale.detail),
+        );
+        report.add_check(
+            "daemon_pid",
+            true,
+            true,
+            "removed stale daemon.pid".to_string(),
+        );
+    } else {
+        report.add_check(
+            "daemon_pid",
+            false,
+            true,
+            format!(
+                "stale daemon.pid ({}): no process holds the lock",
+                stale.detail
+            ),
+        );
     }
+    Ok(())
+}
 
-    let meta = fs::symlink_metadata(&paths.socket)
-        .with_context(|| format!("failed to read socket metadata: {}", paths.socket.display()))?;
+fn check_ipc_socket(
+    socket_path: &Path,
+    ctx: SocketCheckContext,
+    args: &DoctorArgs,
+    report: &mut DoctorReport,
+) -> Result<()> {
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            report_missing_socket(socket_path, ctx.daemon_running, report);
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read socket metadata: {}", socket_path.display())
+            });
+        }
+    };
     if !meta.file_type().is_socket() {
         report.add_check(
             "ipc_socket",
@@ -123,23 +145,49 @@ pub(in crate::app::doctor) fn check_daemon_artifacts(
             false,
             format!(
                 "socket path exists but is not a unix socket: {} (manual cleanup required)",
-                paths.socket.display()
+                socket_path.display()
             ),
         );
         return Ok(());
     }
+    report_present_socket(socket_path, ctx, args, report)
+}
 
+fn report_missing_socket(socket_path: &Path, daemon_running: bool, report: &mut DoctorReport) {
     if daemon_running {
+        report.add_check(
+            "ipc_socket",
+            false,
+            false,
+            format!(
+                "daemon appears running but socket is missing: {}",
+                socket_path.display()
+            ),
+        );
+    } else {
         report.add_check(
             "ipc_socket",
             true,
             false,
-            format!("socket present ({})", paths.socket.display()),
+            format!("socket not present ({})", socket_path.display()),
         );
-    } else if live_backstop {
-        // The socket may belong to the pre-flock daemon the PID record
-        // guards; deleting it could strand a live daemon or admit a second
-        // one, exactly what the daemon's backstop exists to prevent.
+    }
+}
+
+fn report_present_socket(
+    socket_path: &Path,
+    ctx: SocketCheckContext,
+    args: &DoctorArgs,
+    report: &mut DoctorReport,
+) -> Result<()> {
+    if ctx.daemon_running {
+        report.add_check(
+            "ipc_socket",
+            true,
+            false,
+            format!("socket present ({})", socket_path.display()),
+        );
+    } else if ctx.live_backstop {
         report.add_check(
             "ipc_socket",
             false,
@@ -147,15 +195,15 @@ pub(in crate::app::doctor) fn check_daemon_artifacts(
             format!(
                 "socket present but daemon.pid names a live process that does not hold the lock: \
                  manual cleanup required ({})",
-                paths.socket.display()
+                socket_path.display()
             ),
         );
     } else if args.fix {
-        fs::remove_file(&paths.socket)
-            .with_context(|| format!("failed removing stale socket: {}", paths.socket.display()))?;
+        fs::remove_file(socket_path)
+            .with_context(|| format!("failed removing stale socket: {}", socket_path.display()))?;
         report.add_fix(
             "ipc_socket_cleanup",
-            format!("removed stale socket {}", paths.socket.display()),
+            format!("removed stale socket {}", socket_path.display()),
         );
         report.add_check("ipc_socket", true, true, "removed stale socket".to_string());
     } else {
@@ -165,11 +213,10 @@ pub(in crate::app::doctor) fn check_daemon_artifacts(
             true,
             format!(
                 "socket exists but no daemon holds the lock: {}",
-                paths.socket.display()
+                socket_path.display()
             ),
         );
     }
-
     Ok(())
 }
 
@@ -223,60 +270,55 @@ impl PidLine {
     }
 }
 
-fn inspect_daemon_lock(path: &Path) -> Result<DaemonLockState> {
-    // Inspect before opening: opening a FIFO or device that squats on the
-    // lock path could block or have side effects. The daemon refuses such
-    // paths too (lockfile.rs), so doctor reports rather than touches them.
+enum LockFileOpen {
+    Missing,
+    NonRegular,
+    Opened(File),
+}
+
+fn open_lock_file_nofollow(path: &Path) -> Result<LockFileOpen> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => return Ok(DaemonLockState::NonRegular),
+        Ok(meta) if !meta.file_type().is_file() => return Ok(LockFileOpen::NonRegular),
         Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DaemonLockState::Missing),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LockFileOpen::Missing),
         Err(err) => {
             return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
         }
     }
-
-    // O_NOFOLLOW: a symlink swapped in after the check above must not be
-    // followed (the daemon opens its lock the same way).
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DaemonLockState::Missing),
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Ok(DaemonLockState::NonRegular);
-        }
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to open {}", path.display()));
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LockFileOpen::Missing),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(LockFileOpen::NonRegular),
+        Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
     };
-
     let meta = file
         .metadata()
         .with_context(|| format!("failed to inspect {}", path.display()))?;
     if !meta.file_type().is_file() {
-        return Ok(DaemonLockState::NonRegular);
+        return Ok(LockFileOpen::NonRegular);
     }
+    Ok(LockFileOpen::Opened(file))
+}
+
+fn inspect_daemon_lock(path: &Path) -> Result<DaemonLockState> {
+    let file = match open_lock_file_nofollow(path)? {
+        LockFileOpen::Missing => return Ok(DaemonLockState::Missing),
+        LockFileOpen::NonRegular => return Ok(DaemonLockState::NonRegular),
+        LockFileOpen::Opened(file) => file,
+    };
 
     match try_lock_exclusive(&file) {
-        Ok(()) => {
-            // The lock is ours, so no daemon holds it. Mirror the daemon's
-            // startup backstop: a record naming a live process may be
-            // guarding a still-running pre-flock daemon, so it is
-            // manual-only. Otherwise keep the lock held until the fix (or
-            // the end of the check) releases it.
-            match read_pid_line(&file)? {
-                PidLine::Valid(pid) if pid_is_alive(pid) => {
-                    Ok(DaemonLockState::LiveBackstop { pid })
-                }
-                published => Ok(DaemonLockState::Stale(StaleLock {
-                    file,
-                    detail: published.detail(),
-                })),
-            }
-        }
+        Ok(()) => match read_pid_line(&file)? {
+            PidLine::Valid(pid) if pid_is_alive(pid) => Ok(DaemonLockState::LiveBackstop { pid }),
+            published => Ok(DaemonLockState::Stale(StaleLock {
+                file,
+                detail: published.detail(),
+            })),
+        },
         Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(DaemonLockState::Held {
             published: read_pid_line(&file)?,
         }),
@@ -305,11 +347,18 @@ fn held_message(published: &PidLine) -> String {
 }
 
 fn read_pid_line(file: &File) -> Result<PidLine> {
-    let mut raw = String::new();
-    let mut handle = file;
-    handle
-        .read_to_string(&mut raw)
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_LOCK_PID_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .context("failed to read daemon lock file")?;
+
+    if raw_bytes.len() as u64 > MAX_LOCK_PID_BYTES {
+        let preview = String::from_utf8_lossy(&raw_bytes[..MAX_LOCK_PID_BYTES as usize]);
+        return Ok(PidLine::Invalid(format!("{}...", preview.trim())));
+    }
+    let Ok(raw) = std::str::from_utf8(&raw_bytes) else {
+        return Ok(PidLine::Invalid("<non-utf8>".to_string()));
+    };
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -325,28 +374,12 @@ fn read_pid_line(file: &File) -> Result<PidLine> {
 /// path still names the inode this process locked: if the file was replaced
 /// (a daemon started concurrently), leave the new file alone.
 fn remove_stale_lock(path: &Path, stale: &StaleLock) -> Result<()> {
-    let locked = stale
-        .file
-        .metadata()
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    let named = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    if locked.dev() != named.dev() || locked.ino() != named.ino() {
+    if !path_refers_to_same_file(&stale.file, path) {
         bail!("daemon.pid was replaced while it was being inspected; refusing to remove it");
     }
     fs::remove_file(path)
         .with_context(|| format!("failed removing stale daemon.pid: {}", path.display()))?;
     Ok(())
-}
-
-fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
-    // SAFETY: flock(2) operates only on the descriptor owned by `file`;
-    // LOCK_NB keeps it non-blocking so doctor never waits on a live daemon.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(());
-    }
-    Err(std::io::Error::last_os_error())
 }
 
 fn compact_value(value: &str) -> String {
@@ -359,23 +392,6 @@ fn compact_value(value: &str) -> String {
     let mut prefix: String = value.chars().take(max_chars).collect();
     prefix.push_str("...");
     prefix
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-
-    // SAFETY: kill(pid, 0) probes process existence/permission without sending a signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-
-    matches!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(code) if code == libc::EPERM
-    )
 }
 
 #[cfg(test)]

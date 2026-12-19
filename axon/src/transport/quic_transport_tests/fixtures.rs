@@ -1,10 +1,8 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use tempfile::{TempDir, tempdir};
-use tokio_util::sync::CancellationToken;
 
-use super::super::{ConnectionManager, ResponseHandlerFn};
+use super::super::{ConnectionManager, ResponseHandlerFn, TransportConfig};
 use crate::config::AxonPaths;
 use crate::identity::Identity;
 use crate::message::AgentId;
@@ -14,7 +12,6 @@ pub(super) struct TransportPair {
     pub(super) id_a: Identity,
     pub(super) id_b: Identity,
     pub(super) directory_a: PeerDirectory,
-    pub(super) directory_b: PeerDirectory,
     pub(super) transport_a: ConnectionManager,
     pub(super) transport_b: ConnectionManager,
     _dir_a: TempDir,
@@ -59,26 +56,23 @@ pub(super) async fn make_transport_pair_with_options(
     let transport_b = ConnectionManager::bind_cancellable(
         "127.0.0.1:0".parse().unwrap(),
         &id_b,
-        CancellationToken::new(),
-        max_connections_b,
-        Duration::from_secs(15),
-        Duration::from_secs(60),
-        response_handler_b,
-        Duration::from_secs(10),
         directory_b.clone(),
+        TransportConfig {
+            max_connections: max_connections_b,
+            response_handler: response_handler_b,
+            ..TransportConfig::default()
+        },
     )
     .await
     .expect("bind b");
     let transport_a = ConnectionManager::bind_cancellable(
         "127.0.0.1:0".parse().unwrap(),
         &id_a,
-        CancellationToken::new(),
-        max_connections_a,
-        Duration::from_secs(15),
-        Duration::from_secs(60),
-        None,
-        Duration::from_secs(10),
         directory_a.clone(),
+        TransportConfig {
+            max_connections: max_connections_a,
+            ..TransportConfig::default()
+        },
     )
     .await
     .expect("bind a");
@@ -101,7 +95,6 @@ pub(super) async fn make_transport_pair_with_options(
         id_a,
         id_b,
         directory_a,
-        directory_b,
         transport_a,
         transport_b,
         _dir_a: dir_a,
@@ -163,13 +156,8 @@ pub(super) async fn make_transport_trio() -> TransportTrio {
             ConnectionManager::bind_cancellable(
                 "127.0.0.1:0".parse().unwrap(),
                 &ids[index],
-                CancellationToken::new(),
-                128,
-                Duration::from_secs(15),
-                Duration::from_secs(60),
-                None,
-                Duration::from_secs(10),
                 directories[index].clone(),
+                TransportConfig::default(),
             )
             .await
             .expect("bind"),

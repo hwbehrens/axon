@@ -70,7 +70,7 @@ Coverage gaps are detectable by diff when specs change.
 
 | Section | Topic | Primary rubric | Evidence type |
 |---|---|---|---|
-| Message Kinds | 4 kinds, forward compatibility | QUALITY §1 | test, spec compliance |
+| Message Kinds | 5 kinds (`request`, `response`, `message`, `error`, `describe`), forward compatibility | QUALITY §1 | test, spec compliance |
 | Envelope | Wire schema, ref handling | QUALITY §1; DOCUMENTATION §1 | test |
 | Stream Mapping | Kind-to-stream rules | QUALITY §1 | test |
 
@@ -79,10 +79,10 @@ Coverage gaps are detectable by diff when specs change.
 | Section | Topic | Primary rubric | Evidence type |
 |---|---|---|---|
 | §2 | Socket security / permissions | QUALITY §2 | test |
-| §3–4 | IPC commands (send, peers, status, whoami, add/remove_peer, serve, reply) | QUALITY §1; DOCUMENTATION §1 | test, CLI contract |
-| §4 | Error codes | QUALITY §5 | test |
-| §5 | Inbound events / broadcast | QUALITY §1 | test |
-| §6 | Multiple clients / bounded queues | QUALITY §1, §4 | test |
+| §3–4 | IPC commands (`send`, `peers`, `status`, `whoami`, `add_peer`, `remove_peer`, `serve`, `reply`, `who_can`) | QUALITY §1; DOCUMENTATION §1 | test, CLI contract |
+| §5 | Error codes | QUALITY §5 | test |
+| §6 | Inbound events / broadcast | QUALITY §1 | test |
+| §7 | Multiple clients / bounded queues | QUALITY §1, §4 | test |
 
 ### `spec/SPEC.md`
 

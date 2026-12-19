@@ -1,4 +1,4 @@
-.PHONY: all test test-unit test-integration test-e2e test-cli test-all fmt lint check fuzz fuzz-target coverage coverage-html coverage-lcov mutants mutants-fast clean verify ci
+.PHONY: all test test-unit test-integration test-e2e test-cli test-all fmt lint check fuzz fuzz-target coverage coverage-html coverage-lcov mutants mutants-fast baseline clean verify ci
 
 # Default: format, lint, and run all tests
 all: fmt lint test-all
@@ -30,9 +30,9 @@ test: test-all
 fmt:
 	cargo fmt
 
-# Lint (must be warning-free)
+# Lint (must be warning-free across all targets and optional features)
 lint:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 # Type check only (fast)
 check:
@@ -76,15 +76,19 @@ mutants:
 mutants-fast:
 	cargo mutants --timeout 60 --file 'src/message/**' --file 'src/config/**' --file 'src/peer_directory/**' -- --lib
 
+# Reproducible release RSS and idle CPU baseline
+baseline:
+	./scripts/measure_baseline.sh
+
 # Clean build artifacts
 clean:
 	cargo clean
 	rm -rf mutants.out lcov.info
 
-# Pre-commit: the full verification suite
-verify: fmt lint test-cli test-all
+# Pre-commit: the full verification suite (`test-all` includes all CLI contract suites)
+verify: fmt lint test-all
 	@echo "✅ All checks passed"
 
 # CI: everything including coverage
-ci: fmt lint test-cli test-all coverage
+ci: fmt lint test-all coverage
 	@echo "✅ CI pipeline passed"

@@ -1,5 +1,7 @@
 mod connection;
 mod connection_registry;
+mod dialer;
+mod epochs;
 mod quic_transport;
 mod reconnect;
 mod tls;
@@ -29,5 +31,6 @@ pub struct PairRequest {
 }
 
 pub use connection::{SendError, default_error_response};
-pub use quic_transport::{ConnectionManager, InboundReceiver, ResponseHandlerFn};
+pub use connection_registry::ConnectionId;
+pub use quic_transport::{ConnectionManager, InboundReceiver, ResponseHandlerFn, TransportConfig};
 pub use tls::extract_ed25519_pubkey_from_cert_der;

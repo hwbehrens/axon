@@ -43,7 +43,7 @@ async fn two_peers_connect() {
         json!({"probe": true}),
     );
     pair.transport_a
-        .send_to(&pair.directory_a, &peer_b, envelope, Duration::from_secs(5))
+        .send_to(&peer_b, envelope, Duration::from_secs(5))
         .await
         .expect("connect and send");
     assert!(pair.transport_a.has_connection(&peer_b).await);
@@ -62,7 +62,7 @@ async fn send_notify_unidirectional() {
     );
     let result = pair
         .transport_a
-        .send_to(&pair.directory_a, &peer_b, notify, Duration::from_secs(5))
+        .send_to(&peer_b, notify, Duration::from_secs(5))
         .await
         .expect("send");
     assert!(result.is_none());
@@ -90,7 +90,7 @@ async fn send_unknown_unidirectional_kind_preserves_name() {
 
     let result = pair
         .transport_a
-        .send_to(&pair.directory_a, &peer_b, message, Duration::from_secs(5))
+        .send_to(&peer_b, message, Duration::from_secs(5))
         .await
         .expect("send");
     assert!(result.is_none());

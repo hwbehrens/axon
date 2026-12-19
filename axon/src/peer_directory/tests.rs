@@ -461,3 +461,36 @@ async fn concurrent_observations_are_not_clobbered_by_persistent_edits() {
          only by the documented per-peer observation cap)"
     );
 }
+
+#[tokio::test]
+async fn get_candidate_returns_single_candidate_view_and_excludes_enrolled() {
+    let (_root, directory) = directory().await;
+    let candidate = identity(77);
+    let candidate_id = candidate.agent_id().clone();
+    assert!(directory.get_candidate(&candidate_id).await.is_none());
+
+    directory
+        .observe(observation(77, "mdns:single", "127.0.0.1:7777"))
+        .await;
+    let single = directory
+        .get_candidate(&candidate_id)
+        .await
+        .expect("observed candidate view");
+    let listed = directory
+        .list()
+        .await
+        .into_iter()
+        .find(|view| view.identity.agent_id() == &candidate_id)
+        .expect("listed candidate view");
+    assert_eq!(single, listed);
+    assert_eq!(single.trust, PeerTrust::Candidate);
+
+    directory
+        .enroll_candidate(&candidate_id)
+        .await
+        .expect("enroll");
+    assert!(
+        directory.get_candidate(&candidate_id).await.is_none(),
+        "enrolled peers are no longer candidates"
+    );
+}

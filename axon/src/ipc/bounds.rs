@@ -5,7 +5,7 @@
 //! MAX_CANDIDATE_PEERS` peers with unbounded locator strings, or every
 //! connected peer's manifest (up to `MAX_MANIFEST_BYTES` each). Without a
 //! bound, a legal state made those commands permanently unanswerable: the
-//! encoder refused the frame with `message_too_large` every time (I6).
+//! encoder refused the frame with `message_too_large` every time.
 //!
 //! These constructors bound the reply BY CONSTRUCTION — dropping the least
 //! valuable detail first and marking the omission explicitly with
@@ -21,12 +21,12 @@ use super::protocol::{
 /// The complete listing is returned unchanged when it fits. Otherwise
 /// advisory detail is dropped from each peer in order of decreasing value
 /// (manifest service ids, then locators, then display names) and whole
-/// trailing peers are omitted; the bounding constructor returns
-/// [`DaemonReply::PeersBounded`] with an explicit `truncated` marker.
+/// trailing peers are omitted with `truncated: true`.
 pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> DaemonReply {
     let complete = DaemonReply::Peers {
         ok: true,
         peers: peers.clone(),
+        truncated: false,
         req_id: req_id.clone(),
     };
     if encode_reply_line(&complete).is_ok() {
@@ -36,7 +36,7 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
     // `encode_reply_line` permits a body of MAX-1 bytes: the trailing
     // newline is the last byte of the frame.
     let budget = MAX_IPC_LINE_LENGTH - 1;
-    let mut used = match serde_json::to_string(&DaemonReply::PeersBounded {
+    let mut used = match serde_json::to_string(&DaemonReply::Peers {
         ok: true,
         peers: Vec::new(),
         truncated: true,
@@ -55,14 +55,14 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
 
     let mut kept = Vec::with_capacity(peers.len());
     let mut truncated = false;
-    for mut peer in peers {
+    'peers: for mut peer in peers {
         // Drop this peer's least valuable fields until it fits the budget.
         loop {
             let encoded = match serde_json::to_string(&peer) {
                 Ok(encoded) => encoded,
                 Err(_) => {
                     truncated = true;
-                    break;
+                    break 'peers;
                 }
             };
             // `used` already counts the empty array's two framing bytes, so
@@ -81,13 +81,14 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
             } else if peer.display_name.is_some() {
                 peer.display_name = None;
             } else {
-                // Cannot fit even bare: omit the peer from the listing.
-                break;
+                // Strict prefix semantics: once a bare peer cannot fit, stop
+                // scanning so trailing peers cannot leapfrog an omitted peer.
+                break 'peers;
             }
         }
     }
 
-    DaemonReply::PeersBounded {
+    DaemonReply::Peers {
         ok: true,
         peers: kept,
         truncated,
@@ -98,7 +99,7 @@ pub fn bounded_peers_reply(peers: Vec<PeerSummary>, req_id: Option<String>) -> D
 /// The always-fitting fallback for [`bounded_peers_reply`]; the echo is
 /// dropped because it is the only unbounded field.
 fn minimal_peers_reply() -> DaemonReply {
-    DaemonReply::PeersBounded {
+    DaemonReply::Peers {
         ok: true,
         peers: Vec::new(),
         truncated: true,

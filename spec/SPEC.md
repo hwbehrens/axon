@@ -264,7 +264,7 @@ CLI execution contracts:
 - Exit code `0`: success.
 - Exit code `1`: local/runtime failure after argument parsing (I/O, socket connect, decode).
 - Exit code `2`: CLI parse/usage failure (Clap), daemon/application-level failure (`{"ok":false}` reply), or `request` remote envelope with `kind=error`.
-- Exit code `3`: `request` timeout (`{"ok":false,"error":"timeout"}`).
+- Exit code `3`: any send-kind timeout (`request` or `notify`, reported as `{"ok":false,"error":"timeout"}`).
 
 ## 7. File Layout
 
@@ -285,7 +285,7 @@ port: 7100                             # optional, default 7100
 advertise_addr: "my-host.tail:7100"    # optional `axon identity` output override
 ```
 
-Only `name`, `port`, and `advertise_addr` are configurable. Enrolled peers are not configuration; they are managed through IPC and stored in `peers.json`. All tuning values (timeouts, buffer sizes, intervals) are hardcoded as constants. Semantically invalid values that still deserialize are rejected at load: `port` must be non-zero and `name` must be non-blank. Saves replace `config.yaml` through a same-directory temporary file and an atomic rename so a crash never leaves a truncated document.
+Only `name`, `port`, and `advertise_addr` are configurable. Enrolled peers are not configuration; they are managed through IPC and stored in `peers.json`. All tuning values (timeouts, buffer sizes, intervals) are hardcoded as constants. Semantically invalid values that still deserialize are rejected at load: `port` must be non-zero, `name` must be non-blank, and `advertise_addr` must parse as a valid non-zero `host:port` or `ip:port` locator. Saves replace `config.yaml` through a same-directory temporary file and an atomic rename so a crash never leaves a truncated document.
 
 ### Peer Store Format
 

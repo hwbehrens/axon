@@ -163,18 +163,17 @@ fn empty_resolution(tracker: &mut ServiceTracker, fullname: &str) {
 }
 
 #[test]
-fn repeated_empty_refresh_does_not_grow_insertion_order() {
+fn repeated_empty_refresh_consumes_zero_tracking_capacity() {
     let mut tracker = ServiceTracker::new();
 
     for _ in 0..1_000 {
         empty_resolution(&mut tracker, "self-or-malformed._axon._udp.local.");
     }
 
-    assert_eq!(tracker.observations_by_service.len(), 1);
-    assert_eq!(
-        tracker.insertion_order.len(),
-        1,
-        "refreshes of an already-tracked name must not re-append to the order queue"
+    assert!(tracker.observations_by_service.is_empty());
+    assert!(
+        tracker.insertion_order.is_empty(),
+        "empty/self/malformed records must never occupy tracking slots"
     );
 }
 
@@ -197,40 +196,131 @@ fn valid_service_refresh_keeps_single_queue_entry() {
 }
 
 #[test]
-fn unique_empty_services_stay_bounded_at_capacity() {
-    let mut tracker = ServiceTracker::new();
+fn empty_service_flood_cannot_evict_live_peers() {
+    let (local, _) = identity(15);
+    let (remote, public_key) = identity(16);
+    let info = service(&remote, &public_key);
+    let valid = parse_resolved_service(&local, &info).expect("valid observation");
 
-    // More unique names than MAX_TRACKED_SERVICES: each new name past the
-    // cap evicts the oldest live entry, so neither structure may exceed it.
+    let mut tracker = ServiceTracker::new();
+    let _ = tracker.observe_resolution("live-peer._axon._udp.local.".to_string(), valid);
+
+    // Flood more unique empty/malformed service names than MAX_TRACKED_SERVICES:
+    // the live peer must survive untouched with zero Lost events.
     for index in 0..(MAX_TRACKED_SERVICES + 64) {
-        empty_resolution(&mut tracker, &format!("churn-{index}._axon._udp.local."));
+        let events =
+            tracker.observe_resolution(format!("flood-{index}._axon._udp.local."), Vec::new());
+        assert!(events.is_empty(), "empty flood must not evict live peers");
     }
 
-    assert_eq!(tracker.observations_by_service.len(), MAX_TRACKED_SERVICES);
+    assert_eq!(tracker.observations_by_service.len(), 1);
+    assert_eq!(tracker.insertion_order.len(), 1);
     assert!(
-        tracker.insertion_order.len() <= MAX_TRACKED_SERVICES,
-        "order queue must stay bounded by the tracked-service cap"
+        tracker
+            .observations_by_service
+            .contains_key("live-peer._axon._udp.local.")
     );
 }
 
 #[test]
-fn removal_compacts_stale_queue_entries() {
+fn budget_saturated_agent_flood_cannot_evict_live_peers() {
+    let (local, _) = identity(19);
+    let (victim, victim_key) = identity(20);
+    let (attacker, attacker_key) = identity(21);
+
     let mut tracker = ServiceTracker::new();
-    for index in 0..64 {
-        empty_resolution(&mut tracker, &format!("gone-{index}._axon._udp.local."));
+    let victim_obs =
+        parse_resolved_service(&local, &service(&victim, &victim_key)).expect("victim");
+    let _ = tracker.observe_resolution("victim._axon._udp.local.".to_string(), victim_obs);
+
+    // Attacker fills its MAX_OBSERVATIONS_PER_PEER (16) budget across 16 services.
+    for i in 0..MAX_OBSERVATIONS_PER_PEER {
+        let info =
+            service_with_addresses(&attacker, &attacker_key, &format!("192.168.10.{}", 10 + i));
+        let obs = parse_resolved_service(&local, &info).expect("attacker obs");
+        let _ = tracker.observe_resolution(format!("atk-base-{i}._axon._udp.local."), obs);
     }
 
-    for index in 0..64 {
-        let events = tracker.remove_service(&format!("gone-{index}._axon._udp.local."));
-        assert!(events.is_empty());
+    // Attacker now floods > MAX_TRACKED_SERVICES unique service names for the
+    // same saturated keypair: every extra observation is budget-dropped, so
+    // ZERO placeholders are stored and the legitimate victim is never evicted.
+    for i in 0..(MAX_TRACKED_SERVICES + 64) {
+        let info = service_with_addresses(
+            &attacker,
+            &attacker_key,
+            &format!("192.168.20.{}", 1 + (i % 250)),
+        );
+        let obs = parse_resolved_service(&local, &info).expect("attacker flood obs");
+        let events = tracker.observe_resolution(format!("atk-flood-{i}._axon._udp.local."), obs);
+        assert!(
+            events.is_empty(),
+            "budget-saturated flood must never emit Lost/Observed events"
+        );
+    }
+
+    assert!(
+        tracker
+            .observations_by_service
+            .contains_key("victim._axon._udp.local."),
+        "legitimate live peer must survive budget-saturated attacker flood"
+    );
+    assert_eq!(
+        tracker.observations_by_service.len(),
+        1 + MAX_OBSERVATIONS_PER_PEER
+    );
+}
+
+#[test]
+fn port_zero_and_non_unicast_addresses_are_rejected() {
+    let (local, _) = identity(31);
+    let (remote, public_key) = identity(32);
+    let properties = [
+        ("agent_id", remote.as_str()),
+        ("pubkey", public_key.as_str()),
+    ];
+    let port_zero = ServiceInfo::new(
+        SERVICE_TYPE,
+        "zero-port",
+        "zero-port.local.",
+        "192.168.1.50",
+        0,
+        &properties[..],
+    )
+    .expect("service info");
+    assert!(
+        parse_resolved_service(&local, &port_zero)
+            .expect("parses cleanly")
+            .is_empty(),
+        "mDNS SRV port 0 must yield no observations"
+    );
+
+    let bad_ips = service_with_addresses(
+        &remote,
+        &public_key,
+        "0.0.0.0,224.0.0.251,255.255.255.255,::,ff02::fb,192.168.1.55",
+    );
+    let obs = parse_resolved_service(&local, &bad_ips).expect("filters non-unicast");
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].endpoint.unwrap().ip().to_string(), "192.168.1.55");
+}
+
+#[test]
+fn removal_compacts_stale_queue_entries() {
+    let (local, _) = identity(17);
+    let (remote, public_key) = identity(18);
+    let info = service(&remote, &public_key);
+    let mut tracker = ServiceTracker::new();
+    for index in 0..8 {
+        let obs = parse_resolved_service(&local, &info).expect("valid observation");
+        let _ = tracker.observe_resolution(format!("gone-{index}._axon._udp.local."), obs);
+    }
+
+    for index in 0..8 {
+        let _ = tracker.remove_service(&format!("gone-{index}._axon._udp.local."));
     }
 
     assert!(tracker.observations_by_service.is_empty());
-    assert!(
-        tracker.insertion_order.len() < 16,
-        "compaction must prune stale entries: {}",
-        tracker.insertion_order.len()
-    );
+    assert!(tracker.insertion_order.is_empty());
 }
 
 // ---------------------------------------------------------------------------

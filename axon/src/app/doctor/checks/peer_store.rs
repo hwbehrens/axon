@@ -1,3 +1,6 @@
+use std::fs;
+use std::io::ErrorKind;
+
 use anyhow::Result;
 
 use axon::config::AxonPaths;
@@ -46,14 +49,17 @@ pub(in crate::app::doctor) async fn check_peer_store(
         );
     }
 
-    if !paths.peers.exists() {
-        report.add_check(
-            "peer_store",
-            true,
-            false,
-            "peers.json not present (no peers enrolled)".to_string(),
-        );
-        return Ok(());
+    match fs::symlink_metadata(&paths.peers) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            report.add_check(
+                "peer_store",
+                true,
+                false,
+                "peers.json not present (no peers enrolled)".to_string(),
+            );
+            return Ok(());
+        }
+        _ => {}
     }
 
     match PeerStore::new(paths.peers.clone()).validate().await {

@@ -13,6 +13,7 @@ const SCHEME_PREFIX: &str = "axon://";
 pub struct DecodedPeerToken {
     pub pubkey: String,
     pub addr: String,
+    pub locator: PeerLocator,
     pub agent_id: AgentId,
 }
 
@@ -21,7 +22,7 @@ pub fn encode(pubkey_base64: &str, addr: &str) -> Result<String> {
         .decode(pubkey_base64.trim())
         .context("public_key is not valid base64")?;
     ensure_pubkey_length(&key_bytes)?;
-    validate_addr(addr)?;
+    parse_addr(addr)?;
     let key_url = URL_SAFE_NO_PAD.encode(key_bytes);
     Ok(format!("{SCHEME_PREFIX}{key_url}@{}", addr.trim()))
 }
@@ -36,7 +37,7 @@ pub fn decode(token: &str) -> Result<DecodedPeerToken> {
     if pubkey_url.is_empty() {
         anyhow::bail!("peer token pubkey segment is empty");
     }
-    validate_addr(addr_raw)?;
+    let locator = parse_addr(addr_raw)?;
 
     let key_bytes = URL_SAFE_NO_PAD
         .decode(pubkey_url)
@@ -46,6 +47,7 @@ pub fn decode(token: &str) -> Result<DecodedPeerToken> {
     Ok(DecodedPeerToken {
         pubkey,
         addr: addr_raw.trim().to_string(),
+        locator,
         agent_id,
     })
 }
@@ -80,10 +82,8 @@ fn decode_pubkey_bytes(key_bytes: &[u8]) -> Result<(String, AgentId)> {
 /// tokens whose address could never be enrolled, so a user could hold a
 /// syntactically valid token that failed at `add_peer` time; one authority
 /// makes encode, decode, and enrollment agree.
-fn validate_addr(addr: &str) -> Result<()> {
-    PeerLocator::parse(addr)
-        .map(|_| ())
-        .map_err(|err| anyhow!("peer token addr is invalid: {err}"))
+fn parse_addr(addr: &str) -> Result<PeerLocator> {
+    PeerLocator::parse(addr).map_err(|err| anyhow!("peer token addr is invalid: {err}"))
 }
 
 fn derive_agent_id(key_bytes: &[u8]) -> AgentId {

@@ -1,16 +1,19 @@
 //! Runtime cache of capability manifests observed from connected peers.
 //!
 //! Entries are *claims* pulled via `describe` exchanges; they are advisory
-//! views that age out and never grant authority. The cache is bounded and
-//! evicts oldest-inserted entries; re-insertion refreshes recency.
+//! views that age out and never grant authority. Each entry is bound to the
+//! opaque [`ConnectionId`] of the installed physical connection that answered
+//! the pull, so a peer that disconnects and reconnects between queries can
+//! never expose stale services from its superseded connection. All operations
+//! are purely synchronous in-memory map manipulations guarded by a lightweight
+//! `std::sync::Mutex`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
-
 use crate::message::AgentId;
+use crate::transport::ConnectionId;
 
 use super::types::Manifest;
 
@@ -20,6 +23,7 @@ pub const MAX_MANIFEST_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug)]
 struct CachedManifest {
+    connection_id: ConnectionId,
     manifest: Arc<Manifest>,
     fetched_at: Instant,
 }
@@ -30,7 +34,7 @@ struct CacheState {
     order: VecDeque<AgentId>,
 }
 
-/// Bounded, TTL-aware cache of remote peer manifests.
+/// Bounded, connection-scoped, TTL-aware cache of remote peer manifests.
 #[derive(Debug, Clone, Default)]
 pub struct ManifestCache {
     state: Arc<Mutex<CacheState>>,
@@ -41,12 +45,23 @@ impl ManifestCache {
         Self::default()
     }
 
-    /// Store (or refresh) the manifest for a peer.
-    pub async fn insert(&self, agent_id: AgentId, manifest: Manifest) {
-        let mut state = self.state.lock().await;
+    /// Store (or refresh) the manifest for a peer on `connection_id`.
+    ///
+    /// Ignores inserts from a superseded connection when a newer
+    /// [`ConnectionId`] is already cached for the same peer.
+    pub fn insert(&self, agent_id: AgentId, connection_id: ConnectionId, manifest: Manifest) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .map
+            .get(&agent_id)
+            .is_some_and(|existing| existing.connection_id > connection_id)
+        {
+            return;
+        }
         state.map.insert(
             agent_id.clone(),
             CachedManifest {
+                connection_id,
                 manifest: Arc::new(manifest),
                 fetched_at: Instant::now(),
             },
@@ -62,49 +77,82 @@ impl ManifestCache {
         }
     }
 
-    /// Return the manifest when a fresh entry exists (no re-pull needed).
-    pub async fn fresh(&self, agent_id: &AgentId, ttl: Duration) -> Option<Arc<Manifest>> {
-        let state = self.state.lock().await;
+    /// Return the manifest when a fresh entry for `connection_id` exists
+    /// (no re-pull needed).
+    pub fn fresh(
+        &self,
+        agent_id: &AgentId,
+        connection_id: ConnectionId,
+        ttl: Duration,
+    ) -> Option<Arc<Manifest>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .map
             .get(agent_id)
-            .filter(|cached| cached.fetched_at.elapsed() <= ttl)
+            .filter(|cached| {
+                cached.connection_id == connection_id && cached.fetched_at.elapsed() <= ttl
+            })
             .map(|cached| Arc::clone(&cached.manifest))
     }
 
-    /// Return the cached manifest regardless of age (advisory display only).
-    /// Entries are connection-scoped — [`ManifestCache::retain_connected`]
-    /// evicts entries when a peer is no longer connected and [`remove`]
-    /// evicts on revocation — so this reflects the last manifest observed
-    /// while the peer was connected, never a permanently stale record.
-    pub async fn get(&self, agent_id: &AgentId) -> Option<Arc<Manifest>> {
-        let state = self.state.lock().await;
-        state.map.get(agent_id).map(|c| Arc::clone(&c.manifest))
+    /// Return the cached manifest for `connection_id` regardless of age
+    /// (advisory display only). A mismatched `connection_id` returns `None`,
+    /// so `peers` never displays services from a superseded connection even
+    /// when a disconnect-reconnect occurred with no intervening `who_can`.
+    pub fn get(&self, agent_id: &AgentId, connection_id: ConnectionId) -> Option<Arc<Manifest>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .map
+            .get(agent_id)
+            .filter(|cached| cached.connection_id == connection_id)
+            .map(|cached| Arc::clone(&cached.manifest))
     }
 
-    /// Evict entries for peers not in `connected`, keeping the cache
-    /// connection-scoped: entries exist only for peers observed connected at
-    /// the most recent `who_can` query and disappear on disconnect or
-    /// revocation.
-    pub async fn retain_connected(&self, connected: &[AgentId]) {
-        let mut state = self.state.lock().await;
-        state.map.retain(|id, _| connected.contains(id));
-        state.order.retain(|id| connected.contains(id));
+    /// Evict entries whose `(agent_id, connection_id)` is not in `connected`,
+    /// keeping the cache scoped to currently installed connections.
+    pub fn retain_connected(&self, connected: &[(AgentId, ConnectionId)]) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        state.map.retain(|id, cached| {
+            connected
+                .iter()
+                .any(|(peer, conn_id)| peer == id && *conn_id == cached.connection_id)
+        });
+        state.order.retain(|id| state.map.contains_key(id));
     }
 
-    /// Drop one peer's entry (on revocation or disconnect).
-    pub async fn remove(&self, agent_id: &AgentId) {
-        let mut state = self.state.lock().await;
+    /// Drop a peer's entry only when it belongs to `connection_id` (used when
+    /// a `describe` pull observes `no_manifest` so `peers` stops reporting
+    /// withdrawn services without racing a newer connection).
+    pub fn remove_if_connection(&self, agent_id: &AgentId, connection_id: ConnectionId) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .map
+            .get(agent_id)
+            .is_some_and(|cached| cached.connection_id == connection_id)
+        {
+            state.map.remove(agent_id);
+            state.order.retain(|id| id != agent_id);
+        }
+    }
+
+    /// Drop one peer's entry unconditionally (on revocation).
+    pub fn remove(&self, agent_id: &AgentId) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.map.remove(agent_id);
         state.order.retain(|id| id != agent_id);
     }
 
-    pub async fn len(&self) -> usize {
-        self.state.lock().await.map.len()
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .len()
     }
 
-    pub async fn is_empty(&self) -> bool {
-        self.len().await == 0
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

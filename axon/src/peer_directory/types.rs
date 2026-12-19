@@ -13,8 +13,7 @@ use crate::message::AgentId;
 /// Callers (notably the IPC command handler) must distinguish "the peer is
 /// unknown" — a user-facing `peer_not_found`/`peer_not_observed` — from
 /// capacity and persistence failures, which are `internal_error` per
-/// spec/IPC.md §5. Mapping every directory error onto the not-found classes
-/// (the round-six behavior) misreports a failed disk save as a missing peer.
+/// spec/IPC.md §5.
 #[derive(Debug)]
 pub enum DirectoryError {
     /// The target agent is not enrolled.
@@ -103,12 +102,20 @@ impl PeerLocator {
             bail!("peer locator cannot be empty");
         }
         if let Ok(addr) = input.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                bail!("peer locator port must be non-zero");
+            }
             return Ok(Self::Socket(addr));
         }
         let (host, port) = input
             .rsplit_once(':')
             .ok_or_else(|| anyhow::anyhow!("peer locator must be host:port or ip:port"))?;
-        if host.is_empty() || host.chars().any(char::is_whitespace) {
+        if host.is_empty()
+            || host.len() > 253
+            || host.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, ':' | '[' | ']' | '/' | '@')
+            })
+        {
             bail!("peer locator host is invalid");
         }
         let port = port
@@ -223,6 +230,9 @@ impl PeerObservation {
         display_name: Option<Box<str>>,
         source: ObservationSource,
     ) -> Result<Self> {
+        if endpoint.is_some_and(|addr| addr.port() == 0) {
+            bail!("peer observation endpoint port must be non-zero");
+        }
         Ok(Self {
             id,
             identity: PeerIdentity::from_parts(agent_id, public_key)?,
@@ -240,7 +250,7 @@ pub enum PeerTrust {
     Enrolled,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerView {
     pub identity: PeerIdentity,
     pub trust: PeerTrust,

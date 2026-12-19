@@ -265,9 +265,9 @@ async fn save_refuses_serialized_store_over_the_load_cap() {
 
     let remote = identity(1);
     let locators: Vec<PeerLocator> = (0..MAX_LOCATORS_PER_PEER)
-        .map(|index| {
-            PeerLocator::parse(&format!("{}:{}", "x".repeat(200_000), 7000 + index))
-                .expect("long-host locator parses")
+        .map(|index| PeerLocator::Host {
+            host: "x".repeat(200_000).into_boxed_str(),
+            port: 7000 + index as u16,
         })
         .collect();
 

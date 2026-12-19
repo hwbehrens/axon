@@ -49,7 +49,10 @@ async fn revocation_cleans_observations_that_raced_the_snapshot() {
         .observation_index
         .insert(raced_id.clone(), agent_id.clone());
 
-    (plan.apply)(&mut state);
+    let PersistMutation::Commit { apply, .. } = plan.mutation else {
+        panic!("revocation plan must commit a delta");
+    };
+    apply(&mut state);
 
     assert!(!state.enrolled.contains_key(&agent_id));
     assert!(
@@ -176,6 +179,42 @@ async fn save_failure_leaves_memory_and_disk_consistent() {
         "the squatted path must be untouched: no store file replaced it"
     );
     directory.state.read().await.assert_no_ghost_observations();
+}
+
+#[tokio::test]
+async fn idempotent_re_enrollment_skips_disk_persistence() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let pause = std::sync::Arc::new(SavePause::default());
+    let store = PeerStore::with_save_pause(root.path().join("peers.json"), pause.clone());
+    let directory = PeerDirectory::load(identity(99).agent_id().clone(), store)
+        .await
+        .expect("load");
+
+    let peer = identity(70);
+    let locator = PeerLocator::Socket("127.0.0.1:7700".parse().unwrap());
+    directory
+        .enroll(peer.clone(), vec![locator.clone()])
+        .await
+        .expect("initial enroll");
+
+    // Arm the pause: any call to PeerStore::save would block indefinitely.
+    pause.arm();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        directory.enroll(peer.clone(), vec![locator]),
+    )
+    .await
+    .expect("idempotent enroll must not enter PeerStore::save")
+    .expect("idempotent enroll succeeds");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        directory.enroll_candidate(peer.agent_id()),
+    )
+    .await
+    .expect("idempotent enroll_candidate must not enter PeerStore::save")
+    .expect("idempotent enroll_candidate succeeds");
+    pause.release();
 }
 
 #[tokio::test]
