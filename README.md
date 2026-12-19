@@ -352,8 +352,7 @@ These are compile-time constants and cannot be changed via configuration.
 | [`spec/MESSAGE_TYPES.md`](./spec/MESSAGE_TYPES.md) | Message kinds and stream mapping |
 | [`spec/WIRE_FORMAT.md`](./spec/WIRE_FORMAT.md) | Normative wire format for interoperable implementations |
 | [`spec/IPC.md`](./spec/IPC.md) | IPC protocol — Unix socket commands |
-| [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Development guide, module map, testing requirements |
-| [`rubrics/`](./rubrics/) | Evaluation rubrics — quality, documentation, alignment |
+| [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Development guide, architectural traces, and testing |
 | [`SECURITY.md`](./SECURITY.md) | Security policy and vulnerability reporting |
 
 ## License

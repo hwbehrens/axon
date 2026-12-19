@@ -8,7 +8,7 @@
 //! liveness from resolved events alone; membership in the dependency's record
 //! cache is the real liveness signal, and that cache is not exposed. This
 //! module compensates by re-emitting its last-known observation set every
-//! [`MDNS_REFRESH_INTERVAL`] — strictly shorter than the peer directory's
+//! `MDNS_REFRESH_INTERVAL` — strictly shorter than the peer directory's
 //! stale timeout — with a fresh `observed_at`. `ServiceRemoved` (which the
 //! dependency emits when a PTR or the last SRV record expires, or a
 //! re-resolved instance becomes invalid) still closes the loop with `Lost`,
