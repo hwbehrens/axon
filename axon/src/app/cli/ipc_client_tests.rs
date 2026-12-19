@@ -53,16 +53,7 @@ fn request_with_embedded_error_envelope_maps_to_exit_two() {
 
 #[tokio::test]
 async fn send_typed_rejects_oversized_command() {
-    let paths = axon::config::AxonPaths {
-        root: PathBuf::from("/tmp/axon-test-nonexistent"),
-        socket: PathBuf::from("/tmp/axon-test-nonexistent/axon.sock"),
-        config: PathBuf::from("/tmp/axon-test-nonexistent/config.yaml"),
-        peers: PathBuf::from("/tmp/axon-test-nonexistent/peers.json"),
-        legacy_known_peers: PathBuf::from("/tmp/axon-test-nonexistent/known_peers.json"),
-        identity_key: PathBuf::from("/tmp/axon-test-nonexistent/identity.key"),
-        identity_pub: PathBuf::from("/tmp/axon-test-nonexistent/identity.pub"),
-        daemon_lock: PathBuf::from("/tmp/axon-test-nonexistent/daemon.pid"),
-    };
+    let paths = axon::config::AxonPaths::from_root(PathBuf::from("/tmp/axon-test-nonexistent"));
 
     let big_payload = "x".repeat(70_000);
     let command = IpcCommand::Send {

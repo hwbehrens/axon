@@ -293,13 +293,43 @@ fn identity_debug_redacts_private_seed() {
     paths.ensure_root_exists().expect("root");
     let seed = [0x42u8; 32];
     let seed_b64 = STANDARD.encode(seed);
+    let mldsa_seed = [0x53u8; 32];
+    let mldsa_seed_b64 = STANDARD.encode(mldsa_seed);
     fs::write(&paths.identity_key, &seed_b64).expect("write seed");
+    fs::write(&paths.pqc_identity_key, &mldsa_seed_b64).expect("write pqc seed");
 
     let identity = Identity::load_or_generate(&paths).expect("load");
     let debug = format!("{identity:?}");
     assert!(debug.contains(identity.agent_id()));
+    assert!(debug.contains(identity.pq_agent_id()));
     assert!(
-        !debug.contains(&seed_b64) && !debug.contains("66, 66, 66"),
+        !debug.contains(&seed_b64)
+            && !debug.contains(&mldsa_seed_b64)
+            && !debug.contains("66, 66, 66")
+            && !debug.contains("83, 83, 83"),
         "Debug output must never leak private seed material: {debug}"
     );
+}
+
+#[test]
+fn hybrid_pqc_identity_persists_with_0600_key_and_deterministic_id() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AxonPaths::from_root(PathBuf::from(dir.path()));
+
+    let first = Identity::load_or_generate(&paths).expect("first load");
+    let second = Identity::load_or_generate(&paths).expect("second load");
+
+    assert!(first.pq_agent_id().starts_with("pq1."));
+    assert_eq!(first.pq_agent_id(), second.pq_agent_id());
+    assert_eq!(
+        first.hybrid_public_key_base64(),
+        second.hybrid_public_key_base64()
+    );
+    let mode = fs::metadata(&paths.pqc_identity_key)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let pub_b64 = fs::read_to_string(&paths.pqc_identity_pub).expect("read pqc pub");
+    assert_eq!(pub_b64, first.hybrid_public_key_base64());
 }

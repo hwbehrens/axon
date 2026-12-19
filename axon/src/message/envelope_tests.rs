@@ -342,6 +342,46 @@ fn agent_id_borrow_supports_str_keyed_lookup() {
 }
 
 #[test]
+fn pq1_agent_id_derivation_parsing_and_canonical_base32() {
+    let ed = [0x11u8; 32];
+    let mldsa = [0x22u8; 1952];
+    let pq = AgentId::from_hybrid_pubkey_bytes(&ed, &mldsa).expect("derive pq1 id");
+    assert_eq!(pq.scheme(), IdentityScheme::Pq1);
+    assert!(pq.is_pqc());
+    assert!(pq.as_str().starts_with("pq1."));
+    assert_eq!(pq.as_str().len(), 4 + 52);
+
+    // Case-insensitive parse normalizes to lowercase.
+    let upper = pq.as_str().to_ascii_uppercase();
+    assert_eq!(AgentId::parse(&upper).expect("parse upper pq1"), pq);
+
+    // Concatenated blob derivation produces identical ID.
+    let mut blob = Vec::with_capacity(HYBRID_ED25519_MLDSA65_PUBKEY_LEN);
+    blob.extend_from_slice(&ed);
+    blob.extend_from_slice(&mldsa);
+    assert_eq!(AgentId::from_hybrid_pubkey_blob(&blob).unwrap(), pq);
+
+    // Non-canonical trailing padding bits (final char with bottom 4 bits != 0,
+    // e.g. 'b' = 1) MUST be rejected so every 256-bit digest has one string.
+    let mut non_canonical = pq.as_str().to_string();
+    non_canonical.pop();
+    non_canonical.push('b');
+    assert!(
+        AgentId::parse(&non_canonical).is_err(),
+        "non-canonical base32 padding bits must be rejected"
+    );
+
+    // Wrong lengths and invalid alphabet chars (0, 1, 8, 9) must fail.
+    assert!(AgentId::parse("pq1.short").is_err());
+    let mut bad_char = pq.as_str().to_string();
+    bad_char.replace_range(4..5, "8");
+    assert!(AgentId::parse(&bad_char).is_err());
+
+    // Valid DNS SNI label (each label <= 63 bytes).
+    assert!(rustls::pki_types::ServerName::try_from(pq.as_str().to_string()).is_ok());
+}
+
+#[test]
 fn envelope_equality_compares_every_field() {
     let mut base = Envelope::new(agent_a(), agent_b(), MessageKind::Message, json!({}));
     base.ref_id = Some(Uuid::new_v4());
