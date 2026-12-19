@@ -8,6 +8,7 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 
 | ID | Date | Subsystem | Title |
 |---|---|---|---|
+| DEC-037 | 2026-12-18 | transport, identity, message, peer_directory, peer_token, discovery, ipc, cli, doctor, spec | Full-stack pure-Rust hybrid PQC (`X25519MLKEM768` FIPS 203 + composite Ed25519/ML-DSA-65 FIPS 204, 256-bit `pq1` fingerprint pinning, dual-stack `axon/2` + `axon/1`, `crypto_policy: pqc_only` sunset toggle) |
 | DEC-036 | 2026-12-18 | peer_directory, ipc, request_broker, daemon, transport, identity, deps | Make invariants structural and unify crypto/X.509/logging on `ring`, `rustls-webpki`, and `Targets` (163 → 124 crates, 4.47 MiB binary, 4.77 MiB idle RSS) |
 | DEC-035 | 2026-12-18 | repo, docs, ci | Right-size agent plumbing and ceremony: retire rubrics/prompts/plans/agent-index/llms.txt/nested AGENTS and score/line-count CI gates; keep invariants in Rust module docs |
 | DEC-034 | 2026-12-18 | fuzz, transport, discovery, request_broker, peer_directory, daemon, identity, config, doctor, deps | Re-audit & RustSec closure: canonical fuzz roundtrip, single-encode sends, budget-first mDNS eviction, fail-closed pairing limiter, TaskTracker shutdown lock retention, local-file hardening parity, and Dec 2026 RustSec advisory clearance |
@@ -48,6 +49,12 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 ---
 
 ## Entries
+
+### DEC-037: Full-stack pure-Rust hybrid PQC (`X25519MLKEM768` + composite Ed25519/ML-DSA-65) with `pqc_only` sunset toggle
+
+Date: 2026-12-18 | Subsystem: transport, identity, message, peer_directory, peer_token, discovery, ipc, cli, doctor, spec
+
+To support NIST's accelerated retirement of non-quantum cryptography without breaking rolling upgrades or adding C/cmake build dependencies, AXON adds end-to-end pure-Rust hybrid PQC across key exchange, identity, authentication, enrollment, discovery, and operator tooling: **(1) Hybrid KEM (`transport/pqc_kx.rs`):** pure-Rust `ml-kem` (FIPS 203 ML-KEM-768) composed with `ring`'s `X25519` into `NamedGroup::X25519MLKEM768` (`0x11ec`, IETF `draft-ietf-tls-ecdhe-mlkem`), preferred by default under `crypto_policy: hybrid` and strictly required with no classical fallback under `crypto_policy: pqc_only` (`config.yaml` or `--pqc-only`). **(2) Hybrid identity & composite TLS 1.3 auth (`identity/hybrid_cert.rs`, `transport/hybrid_tls.rs`):** persistent 32-byte ML-DSA-65 seed (`identity.pqc.key`, `ml-dsa` FIPS 204 with `zeroize`) paired with `identity.key`, self-signed RFC 5280 composite X.509v3 certs (IETF LAMPS OID `1.3.6.1.5.5.7.6.48`, strictly parsed via `rustls-webpki`), and composite TLS 1.3 `SignatureScheme(0xfe09)` requiring **both** Ed25519 and ML-DSA-65 signatures to verify. **(3) 256-bit quantum-safe fingerprint pinning:** `pq1.<52 lowercase base32>` Agent IDs commit to full 256-bit `SHA-256("axon-pq1-identity-v1\0" || ed25519_pk || mldsa65_pk)` (128-bit quantum preimage security, valid 52-char DNS/SNI label), keeping `axon://pq1.<52b32>@host:port` tokens (~80 B), mDNS TXT records (`pq_agent_id`), and `peers.json` compact without embedding 1,984-byte ML-DSA keys. **(4) Dual-stack `axon/2` + `axon/1` & retirement:** dialing `pq1.*` peers exclusively negotiates `axon/2` + `X25519MLKEM768` + composite auth (downgrade-proof); `crypto_policy: pqc_only` rejects `axon/1`, classical enrollments, classical mDNS candidates, and flags any remaining `ed25519.*` peers in `axon doctor`.
 
 ### DEC-036: Make invariants structural and unify crypto/X.509/logging dependencies
 

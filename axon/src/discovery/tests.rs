@@ -548,3 +548,69 @@ fn display_name_is_truncated_on_a_char_boundary() {
     assert_eq!(name.chars().count(), MAX_DISPLAY_NAME_BYTES / 2);
     assert!(name.chars().all(|ch| ch == '\u{e9}'));
 }
+
+#[test]
+fn mdns_prefers_pq_agent_id_and_pqc_only_ignores_classical_peers() {
+    let (local_ed, _) = identity(40);
+    let local_pq = AgentId::from_hybrid_pubkey_bytes(&[40u8; 32], &[40u8; 1952]).unwrap();
+    let (remote_ed, remote_pk) = identity(41);
+    let remote_pq = AgentId::from_hybrid_pubkey_bytes(&[41u8; 32], &[41u8; 1952]).unwrap();
+
+    // Dual-stack advertisement carrying both pq_agent_id and legacy fields
+    // resolves to the compact 256-bit pq1 candidate.
+    let dual_props = [
+        ("pq_agent_id", remote_pq.as_str()),
+        ("agent_id", remote_ed.as_str()),
+        ("pubkey", remote_pk.as_str()),
+    ];
+    let dual = ServiceInfo::new(
+        SERVICE_TYPE,
+        "dual-peer",
+        "dual-peer.local.",
+        "192.168.1.42",
+        7100,
+        &dual_props[..],
+    )
+    .expect("dual service");
+    let obs =
+        parse_resolved_service_with_policy(&local_ed, Some(&local_pq), CryptoPolicy::Hybrid, &dual)
+            .expect("dual parses");
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].identity.agent_id(), &remote_pq);
+    assert!(obs[0].identity.public_key().is_empty());
+
+    // Self pq_agent_id advertisement is ignored.
+    let self_props = [("pq_agent_id", local_pq.as_str())];
+    let self_info = ServiceInfo::new(
+        SERVICE_TYPE,
+        "self-pq",
+        "self-pq.local.",
+        "192.168.1.43",
+        7100,
+        &self_props[..],
+    )
+    .expect("self pq service");
+    assert!(
+        parse_resolved_service_with_policy(
+            &local_ed,
+            Some(&local_pq),
+            CryptoPolicy::PqcOnly,
+            &self_info,
+        )
+        .expect("self parses")
+        .is_empty()
+    );
+
+    // Classical-only advertisement is ignored under CryptoPolicy::PqcOnly.
+    let legacy = service(&remote_ed, &remote_pk);
+    assert!(
+        parse_resolved_service_with_policy(
+            &local_ed,
+            Some(&local_pq),
+            CryptoPolicy::PqcOnly,
+            &legacy,
+        )
+        .expect("legacy ignored")
+        .is_empty()
+    );
+}

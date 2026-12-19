@@ -14,6 +14,8 @@ fn ipc_whoami_command_and_response_shape() {
         info: axon::ipc::WhoamiInfo {
             agent_id: "ed25519.test".to_string(),
             public_key: "pubkey_base64".to_string(),
+            pq_agent_id: None,
+            crypto_policy: None,
             name: Some("test-agent".to_string()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: 123,

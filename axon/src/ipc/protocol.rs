@@ -324,6 +324,10 @@ pub struct WhoamiInfo {
     pub agent_id: String,
     pub public_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crypto_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub version: String,
     pub uptime_secs: u64,

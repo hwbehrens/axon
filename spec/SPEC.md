@@ -23,22 +23,18 @@ OpenClaw ←→ [Unix Socket] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON D
 ## 1. Identity
 
 ### Key Generation
-- On first run, generate an **Ed25519** signing keypair.
-- Store private key seed at `~/.axon/identity.key` as base64 text encoding of 32 bytes (chmod 600).
-- Store public key at `~/.axon/identity.pub` (base64).
-- Implementations MUST reject non-base64 or non-UTF-8 `identity.key` contents; automatic in-place migration from legacy raw seed files is not supported.
-- **Agent ID** = `ed25519.` prefix + first 16 bytes of SHA-256(public key), hex-encoded. 40 chars total (e.g. `ed25519.a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4`). The type prefix enables future algorithm agility.
+- On first run, generate a persistent **hybrid post-quantum identity** comprising:
+  - an **Ed25519** signing keypair (`~/.axon/identity.key` base64 32-byte seed, chmod 600; `~/.axon/identity.pub` base64 32-byte public key);
+  - a **NIST FIPS 204 ML-DSA-65** signing keypair (`~/.axon/identity.pqc.key` base64 32-byte seed, chmod 600; `~/.axon/identity.pqc.pub` base64 1,984-byte canonical `ed25519_pk || mldsa65_pk` public key).
+- Implementations MUST reject non-base64 or non-UTF-8 key file contents; automatic in-place migration from legacy raw seed files is not supported.
+- **Hybrid PQC Agent ID (`pq1`)** = `pq1.` prefix + full **256-bit** `SHA-256("axon-pq1-identity-v1\0" || ed25519_pk (32 B) || mldsa65_pk (1,952 B))` encoded as 52 lowercase unpadded RFC 4648 base32 characters (`[a-z2-7]`, 56 chars total — fits within one 63-byte DNS/SNI label and provides 128-bit quantum Grover preimage resistance). Because the 256-bit Agent ID cryptographically commits to the full 1,984-byte composite public key, `axon://pq1.<52b32>@<host>:<port>` tokens, mDNS TXT records, and `peers.json` remain compact without embedding multi-kilobyte keys.
+- **Legacy v1 Agent ID (`ed25519`)** = `ed25519.` prefix + first 16 bytes of `SHA-256(ed25519_pk)`, hex-encoded (40 chars total). Retained for dual-stack rolling upgrades under `crypto_policy: hybrid` and rejected under `crypto_policy: pqc_only`.
 
-### Self-Signed Certificate
-- On startup, generate a self-signed X.509 certificate from the Ed25519 keypair using `rcgen`.
-- Certificate is ephemeral (regenerated each launch) — only the underlying keypair is persistent.
-- This certificate is used for QUIC's TLS 1.3 handshake (mTLS).
-
-### Why Ed25519?
-- Signing + identity in one keypair (no separate encryption keys needed — QUIC handles encryption).
-- Fast signature generation/verification.
-- Small keys (32 bytes public, 64 bytes private).
-- Well-supported in Rust (`ed25519-dalek`, `rcgen`).
+### Ephemeral Self-Signed Certificates & Cryptographic Policy
+- On startup, generate ephemeral self-signed X.509v3 certificates:
+  - a **composite Ed25519 + ML-DSA-65** X.509v3 certificate (`OID 1.3.6.1.5.5.7.6.48`, `axon/2` ALPN, composite TLS 1.3 signature scheme `0xfe09`) requiring **both** Ed25519 and ML-DSA-65 signatures to verify;
+  - under `crypto_policy: hybrid`, a legacy **Ed25519** X.509v3 certificate (`axon/1` ALPN) for interoperability with v1 peers.
+- **Key exchange**: QUIC/TLS 1.3 negotiates **hybrid `X25519MLKEM768`** (NIST FIPS 203 ML-KEM-768 + X25519, `NamedGroup 0x11ec`) by default. Under `crypto_policy: hybrid`, 1-RTT fallback to classical `X25519` is permitted for legacy `axon/1` peers. Under `crypto_policy: pqc_only` (`config.yaml` or `axon daemon --pqc-only`), `X25519MLKEM768` + `axon/2` + composite Ed25519/ML-DSA-65 mTLS are strictly enforced and all classical-only key exchanges, enrollments, and peers are rejected.
 
 ## 2. Discovery, Enrollment, and Peer State
 
@@ -46,7 +42,7 @@ OpenClaw ←→ [Unix Socket] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON D
 
 - AXON uses DNS-SD/mDNS service type `_axon._udp.local.` for local-link discovery.
 - DNS-SD SRV data supplies the current hostname and QUIC port.
-- TXT records contain `agent_id=ed25519.<32 hex chars>` and `pubkey=<base64 Ed25519 public key>`.
+- TXT records advertise `pq_agent_id=pq1.<52 base32 chars>` (and under `crypto_policy: hybrid`, also legacy `agent_id=ed25519.<32 hex chars>` + `pubkey=<base64 Ed25519 public key>`). Under `crypto_policy: pqc_only`, only `pq1` advertisements are emitted and classical-only advertisements are ignored.
 - Browsing is continuous. Each service instance/interface observation has its own lifetime; losing one observation MUST NOT erase another observation for the same peer.
 - Before exposing an observation, AXON validates that `agent_id` is derived from `pubkey` exactly as specified in §1.
 - Observations are untrusted candidates. Discovery MUST NOT add a key to the TLS pin set or initiate an authenticated connection.
@@ -89,7 +85,7 @@ Automatic discovery is local-link only. AXON does not define a rendezvous, STUN,
 ### Connection Lifecycle
 1. A peer is explicitly enrolled and has at least one current or configured locator.
 2. Either side may initiate a QUIC connection. When simultaneous cross-dials race, the lexicographically lower Agent ID is the preferred initiator; this is a tie-breaker, not a restriction on dialing an empty slot.
-3. mTLS handshake: both sides present self-signed certificates with ALPN token `axon/1`. Each side validates the peer certificate against the enrolled pin. Unknown or mismatched peers are rejected during TLS.
+3. mTLS handshake: both sides present self-signed certificates. Hybrid PQC peers negotiate ALPN `axon/2`, hybrid `X25519MLKEM768` key exchange exclusively, and composite Ed25519 + ML-DSA-65 TLS 1.3 authentication pinned by 256-bit `pq1` Agent ID. Under `crypto_policy: hybrid`, legacy v1 peers may negotiate ALPN `axon/1` with Ed25519 certificates (`X25519MLKEM768` preferred, `X25519` fallback). Under `crypto_policy: pqc_only`, only `axon/2` is offered or accepted. Unknown or mismatched peers are rejected during TLS.
 4. Exactly one authoritative connection slot exists per peer. A healthy incumbent wins within its generation and duplicates are closed. The lexicographically-lower-initiator preference is only a tie-breaker for simultaneous cross-dials: a preferred-direction candidate may replace a healthy incumbent solely while that incumbent's cross-dial race can still be in flight (within one dial timeout of its installation); afterwards the healthy incumbent wins regardless of direction.
 5. Failure, an unhealthy transition, or a failed/timed-out exchange advances the generation. Retrying the exchange redials rather than reusing suspect state. A replacement must authenticate before it occupies the empty slot.
 6. On disconnect: reconnect with exponential backoff (1s, 2s, 4s, ... max 30s). Outcomes and teardown from an older generation cannot mutate a newer slot.
@@ -192,9 +188,10 @@ Unix socket permissions (`0600`, user-only) as baseline. Peer UID credential che
 ## 6. CLI
 
 ```
-axon [-q | -v | -vv] [--state-root <dir>] daemon [--port 7100] [--disable-mdns]
+axon [-q | -v | -vv] [--state-root <dir>] daemon [--port 7100] [--disable-mdns] [--pqc-only]
     Start the daemon. Runs in foreground (use systemd/launchd for background).
     --disable-mdns uses enrolled peers' configured locators only.
+    --pqc-only enforces hybrid PQC (X25519MLKEM768 + axon/2 + Ed25519/ML-DSA-65) exclusively, overriding config.yaml.
     --state-root sets the AXON state root (socket/identity/config), enabling multi-agent-per-host layouts.
     Aliases: --state, --root. Env fallback: AXON_ROOT. Default: ~/.axon.
     Verbosity: -q (warn), default (info), -v (debug), -vv (trace).
@@ -272,6 +269,8 @@ CLI execution contracts:
 ~/.axon/
 ├── identity.key        # Ed25519 private seed (base64 text, chmod 600)
 ├── identity.pub        # Ed25519 public key (base64)
+├── identity.pqc.key    # ML-DSA-65 private seed (base64 text, chmod 600)
+├── identity.pqc.pub    # Composite Ed25519+ML-DSA-65 public key (base64)
 ├── config.yaml         # Optional local daemon settings
 ├── peers.json          # Canonical enrolled-peer store (daemon-managed)
 ├── daemon.pid          # Runtime single-instance lock (removed on clean shutdown)
@@ -283,9 +282,10 @@ CLI execution contracts:
 name: my-agent                         # optional display name
 port: 7100                             # optional, default 7100
 advertise_addr: "my-host.tail:7100"    # optional `axon identity` output override
+crypto_policy: hybrid                  # optional: hybrid (default) | pqc_only
 ```
 
-Only `name`, `port`, and `advertise_addr` are configurable. Enrolled peers are not configuration; they are managed through IPC and stored in `peers.json`. All tuning values (timeouts, buffer sizes, intervals) are hardcoded as constants. Semantically invalid values that still deserialize are rejected at load: `port` must be non-zero, `name` must be non-blank, and `advertise_addr` must parse as a valid non-zero `host:port` or `ip:port` locator. Saves replace `config.yaml` through a same-directory temporary file and an atomic rename so a crash never leaves a truncated document.
+Only `name`, `port`, `advertise_addr`, and `crypto_policy` are configurable. Enrolled peers are not configuration; they are managed through IPC and stored in `peers.json`. All tuning values (timeouts, buffer sizes, intervals) are hardcoded as constants. Semantically invalid values that still deserialize are rejected at load: `port` must be non-zero, `name` must be non-blank, and `advertise_addr` must parse as a valid non-zero `host:port` or `ip:port` locator. Saves replace `config.yaml` through a same-directory temporary file and an atomic rename so a crash never leaves a truncated document.
 
 ### Peer Store Format
 
@@ -296,9 +296,13 @@ Only `name`, `port`, and `advertise_addr` are configurable. Enrolled peers are n
   "version": 1,
   "peers": [
     {
+      "agent_id": "pq1.<52 base32 chars>",
+      "locators": ["peer-host-or-ip:7100"]
+    },
+    {
       "agent_id": "ed25519.abc...",
       "pubkey": "<base64>",
-      "locators": ["peer-host-or-ip:7100"]
+      "locators": ["legacy-peer:7100"]
     }
   ]
 }

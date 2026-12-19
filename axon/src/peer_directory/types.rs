@@ -58,8 +58,32 @@ pub struct PeerIdentity {
 
 impl PeerIdentity {
     pub fn from_parts(agent_id: AgentId, public_key: &str) -> Result<Self> {
+        let trimmed = public_key.trim();
+        if agent_id.is_pqc() {
+            if trimmed.is_empty() {
+                return Ok(Self {
+                    agent_id,
+                    public_key: String::new(),
+                });
+            }
+            let bytes = STANDARD
+                .decode(trimmed)
+                .context("peer public key is not valid base64")?;
+            let derived = AgentId::from_hybrid_pubkey_blob(&bytes)?;
+            if agent_id != derived {
+                bail!(
+                    "agent_id {} does not match public key-derived identity {}",
+                    agent_id,
+                    derived
+                );
+            }
+            return Ok(Self {
+                agent_id: derived,
+                public_key: STANDARD.encode(bytes),
+            });
+        }
         let bytes = STANDARD
-            .decode(public_key.trim())
+            .decode(trimmed)
             .context("peer public key is not valid base64")?;
         let derived = AgentId::from_pubkey_bytes(&bytes)?;
         if agent_id != derived {
@@ -72,6 +96,18 @@ impl PeerIdentity {
         Ok(Self {
             agent_id: derived,
             public_key: STANDARD.encode(bytes),
+        })
+    }
+
+    /// Construct a hybrid PQC peer identity pinned directly by its 256-bit
+    /// SHA-256 `pq1.<52b32>` fingerprint.
+    pub fn from_pq_fingerprint(agent_id: AgentId) -> Result<Self> {
+        if !agent_id.is_pqc() {
+            bail!("expected a pq1 Agent ID for fingerprint pinning, got {agent_id}");
+        }
+        Ok(Self {
+            agent_id,
+            public_key: String::new(),
         })
     }
 

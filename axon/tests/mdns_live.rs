@@ -157,6 +157,8 @@ async fn live_bonjour_discovers_candidates_before_explicit_enrollment() {
         MdnsAdvertisement {
             agent_id: agent_a,
             pubkey: identity_a.public_key_base64().to_owned(),
+            pq_agent_id: None,
+            crypto_policy: axon::config::CryptoPolicy::Hybrid,
             port: free_port(),
         },
         sender_a,
@@ -166,6 +168,8 @@ async fn live_bonjour_discovers_candidates_before_explicit_enrollment() {
         MdnsAdvertisement {
             agent_id: agent_b,
             pubkey: identity_b.public_key_base64().to_owned(),
+            pq_agent_id: None,
+            crypto_policy: axon::config::CryptoPolicy::Hybrid,
             port: free_port(),
         },
         sender_b,

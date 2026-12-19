@@ -21,6 +21,7 @@ mod drain;
 mod enrollment;
 mod lease;
 mod ports;
+mod pqc;
 mod saturation;
 mod timeouts;
 mod traffic;

@@ -119,6 +119,10 @@ pub(crate) enum Commands {
         /// Override address used for URI output (`host:port` or `ip:port`).
         #[arg(long, value_name = "ADDR")]
         addr: Option<String>,
+        /// Print the legacy classical Ed25519 `axon://` URI instead of the
+        /// default hybrid PQC `axon://pq1...` URI.
+        #[arg(long)]
+        legacy: bool,
     },
     /// Enroll an observed Agent ID or an `axon://` peer token.
     Connect { peer: String },
@@ -213,8 +217,8 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
             )
             .await
         }
-        Commands::Identity { json, addr } => {
-            run_identity(&resolve_paths()?, json, addr.as_deref()).await
+        Commands::Identity { json, addr, legacy } => {
+            run_identity(&resolve_paths()?, json, addr.as_deref(), legacy).await
         }
         Commands::Connect { peer } => run_connect(&resolve_paths()?, peer).await,
         Commands::Forget { agent_id } => run_forget(&resolve_paths()?, &agent_id).await,
@@ -301,26 +305,37 @@ async fn run_renderable_ipc<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn run_identity(paths: &AxonPaths, json: bool, addr: Option<&str>) -> Result<ExitCode> {
+async fn run_identity(
+    paths: &AxonPaths,
+    json: bool,
+    addr: Option<&str>,
+    legacy: bool,
+) -> Result<ExitCode> {
     let identity = Identity::load_or_generate(paths)?;
     let config = Config::load(&paths.config).await?;
     let port = config.effective_port(None);
     let addr = select_identity_addr(addr, config.advertise_addr.as_deref(), port)
         .context("failed to determine identity advertise address")?;
-    let uri = peer_token::encode(identity.public_key_base64(), &addr)
-        .context("failed to construct peer URI")?;
+    let pq_uri = peer_token::encode_pq(identity.pq_agent_id(), &addr)
+        .context("failed to construct hybrid PQC peer URI")?;
+    let legacy_uri = peer_token::encode(identity.public_key_base64(), &addr)
+        .context("failed to construct legacy peer URI")?;
+    let primary_uri = if legacy { &legacy_uri } else { &pq_uri };
     if json {
         let (addr_host, addr_port) = split_addr_port(&addr)?;
-        let rendered = cli::format::render_identity_json(
-            identity.agent_id(),
-            identity.public_key_base64(),
-            &addr_host,
-            addr_port,
-            &uri,
-        )?;
+        let rendered = cli::format::render_identity_json(cli::format::IdentityJsonFields {
+            agent_id: identity.agent_id(),
+            pq_agent_id: identity.pq_agent_id(),
+            public_key: identity.public_key_base64(),
+            addr: &addr_host,
+            port: addr_port,
+            uri: primary_uri,
+            pq_uri: &pq_uri,
+            legacy_uri: &legacy_uri,
+        })?;
         println!("{rendered}");
     } else {
-        println!("{}", cli::format::render_identity_human(&uri));
+        println!("{}", cli::format::render_identity_human(primary_uri));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -473,8 +488,9 @@ pub(crate) fn init_tracing(verbose: u8, quiet: bool) {
 }
 
 fn parse_agent_id_arg(input: &str) -> std::result::Result<String, String> {
-    canonicalize_agent_id(input)
-        .ok_or_else(|| format!("invalid agent_id '{input}'; expected format ed25519.<32 hex>"))
+    canonicalize_agent_id(input).ok_or_else(|| {
+        format!("invalid agent_id '{input}'; expected pq1.<52 base32> or ed25519.<32 hex>")
+    })
 }
 
 fn canonicalize_agent_id(input: &str) -> Option<String> {
