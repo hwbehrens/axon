@@ -78,10 +78,10 @@ fn command_reply_ignores_unsolicited_event_lines() {
         root.path(),
         vec![
             json!({
-                "event": "pair_request",
+                "event": "peer_candidate",
                 "agent_id": VALID_AGENT_ID,
-                "pubkey": "Zm9v",
-                "addr": "127.0.0.1:7100"
+                "locators": ["127.0.0.1:7100"],
+                "source": "mdns"
             }),
             json!({
                 "ok": true,
@@ -103,7 +103,7 @@ fn command_reply_ignores_unsolicited_event_lines() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Uptime: 7s"));
-    assert!(!stdout.contains("pair_request"));
+    assert!(!stdout.contains("peer_candidate"));
 
     let command = server.join().expect("server thread");
     assert_eq!(command["cmd"], "status");

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::DistinguishedName;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
@@ -24,12 +24,24 @@ use crate::transport::PairRequest;
 
 static CRYPTO_PROVIDER: OnceLock<()> = OnceLock::new();
 
+/// Pure post-quantum TLS 1.3 signature verification table containing ONLY
+/// RFC 9881 / FIPS 204 `ML-DSA-65` (`0x0905`) backed by `aws-lc-rs`.
+static MLDSA65_VERIFY_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::aws_lc_rs::ML_DSA_65],
+    mapping: &[(
+        rustls::SignatureScheme::ML_DSA_65,
+        &[webpki::aws_lc_rs::ML_DSA_65],
+    )],
+};
+
 /// Build an `aws-lc-rs`-backed TLS 1.3 [`CryptoProvider`] strictly enforcing
-/// pure post-quantum `ML-KEM-768` (`0x0201`, FIPS 203) key exchange with no
-/// classical fallback.
+/// pure post-quantum `ML-KEM-768` (`0x0201`, FIPS 203) key exchange and
+/// `ML-DSA-65` (`0x0905`, FIPS 204) signature verification with no classical
+/// fallback.
 pub(crate) fn pqc_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM768];
+    provider.signature_verification_algorithms = MLDSA65_VERIFY_ALGS;
     Arc::new(provider)
 }
 
@@ -276,12 +288,7 @@ fn verify_mldsa65_tls13_signature(
             "only ML-DSA-65 TLS 1.3 signatures are accepted".to_string(),
         ));
     }
-    rustls::crypto::verify_tls13_signature(
-        message,
-        cert,
-        dss,
-        &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
-    )
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &MLDSA65_VERIFY_ALGS)
 }
 
 impl ServerCertVerifier for PqcServerCertVerifier {

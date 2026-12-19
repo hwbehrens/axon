@@ -8,6 +8,15 @@ use super::{bounded_peers_reply, bounded_who_can_reply};
 use crate::ipc::protocol::{
     DaemonReply, MAX_IPC_LINE_LENGTH, PeerSummary, ServiceMatch, ServiceSummary, encode_reply_line,
 };
+use crate::message::{AgentId, MLDSA65_PUBKEY_LEN};
+
+fn pq_id(seed: u16) -> String {
+    let mut key = [0u8; MLDSA65_PUBKEY_LEN];
+    key[..2].copy_from_slice(&seed.to_be_bytes());
+    AgentId::from_mldsa65_pubkey(&key)
+        .expect("valid pq1 id")
+        .to_string()
+}
 
 fn peer(agent_id: &str, locators: Vec<String>) -> PeerSummary {
     PeerSummary {
@@ -46,11 +55,11 @@ fn peers_reply_with_overlong_locators_is_bounded_and_marked() {
     let reply = bounded_peers_reply(
         vec![
             peer(
-                "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &pq_id(1),
                 vec![format!("{}.example:7100", "a".repeat(40_000))],
             ),
             peer(
-                "ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &pq_id(2),
                 vec![format!("{}.example:7100", "b".repeat(40_000))],
             ),
         ],
@@ -77,7 +86,7 @@ fn peers_reply_with_overlong_locators_is_bounded_and_marked() {
 fn peers_reply_with_one_pathological_peer_is_still_answered() {
     let reply = bounded_peers_reply(
         vec![peer(
-            "ed25519.cccccccccccccccccccccccccccccccc",
+            &pq_id(3),
             vec![format!("{}.example:7100", "c".repeat(200_000))],
         )],
         None,
@@ -92,10 +101,10 @@ fn peers_reply_with_one_pathological_peer_is_still_answered() {
 /// trailing peers and still fits: the peer count itself is variable.
 #[test]
 fn peers_reply_bounds_the_number_of_listed_peers() {
-    let peers: Vec<PeerSummary> = (0..512)
+    let peers: Vec<PeerSummary> = (0..512u16)
         .map(|index| {
             peer(
-                &format!("ed25519.{index:032x}"),
+                &pq_id(index),
                 vec![format!("{}.example:7100", "x".repeat(200))],
             )
         })
@@ -113,10 +122,7 @@ fn peers_reply_bounds_the_number_of_listed_peers() {
 #[test]
 fn complete_peers_reply_keeps_its_shape() {
     let reply = bounded_peers_reply(
-        vec![peer(
-            "ed25519.dddddddddddddddddddddddddddddddd",
-            vec!["127.0.0.1:7100".to_string()],
-        )],
+        vec![peer(&pq_id(4), vec!["127.0.0.1:7100".to_string()])],
         None,
     );
     assert!(matches!(reply, DaemonReply::Peers { .. }));
@@ -132,10 +138,7 @@ fn complete_peers_reply_keeps_its_shape() {
 #[test]
 fn peers_reply_never_exceeds_the_limit_even_with_an_overbound_req_id() {
     let reply = bounded_peers_reply(
-        vec![peer(
-            "ed25519.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            vec!["127.0.0.1:7100".to_string()],
-        )],
+        vec![peer(&pq_id(5), vec!["127.0.0.1:7100".to_string()])],
         Some("r".repeat(70_000)),
     );
 
@@ -154,18 +157,16 @@ fn peers_reply_never_exceeds_the_limit_even_with_an_overbound_req_id() {
 /// push `who_can` past the line limit; the reply must be capped explicitly.
 #[test]
 fn who_can_reply_with_many_manifests_is_bounded_and_marked() {
-    let matches: Vec<ServiceMatch> = (0..256)
+    let matches: Vec<ServiceMatch> = (0..256u16)
         .map(|index| ServiceMatch {
-            agent_id: format!("ed25519.{index:032x}"),
+            agent_id: pq_id(index),
             services: vec![ServiceSummary {
                 id: format!("svc-{index}"),
                 description: "d".repeat(1024),
             }],
         })
         .collect();
-    let unreachable: Vec<String> = (0..256)
-        .map(|index| format!("ed25519.{index:032x}"))
-        .collect();
+    let unreachable: Vec<String> = (0..256u16).map(pq_id).collect();
 
     let reply = bounded_who_can_reply(matches, unreachable, Some("req-2".to_string()));
 
@@ -187,13 +188,13 @@ fn who_can_reply_with_many_manifests_is_bounded_and_marked() {
 fn complete_who_can_reply_keeps_its_shape() {
     let reply = bounded_who_can_reply(
         vec![ServiceMatch {
-            agent_id: "ed25519.ffffffffffffffffffffffffffffffff".to_string(),
+            agent_id: pq_id(10),
             services: vec![ServiceSummary {
                 id: "cargo_test".to_string(),
                 description: "Run cargo test.".to_string(),
             }],
         }],
-        vec!["ed25519.11111111111111111111111111111111".to_string()],
+        vec![pq_id(11)],
         None,
     );
     assert!(matches!(
@@ -214,7 +215,7 @@ fn complete_who_can_reply_keeps_its_shape() {
 fn who_can_reply_never_exceeds_the_limit_even_with_an_overbound_req_id() {
     let reply = bounded_who_can_reply(
         vec![ServiceMatch {
-            agent_id: "ed25519.22222222222222222222222222222222".to_string(),
+            agent_id: pq_id(12),
             services: vec![],
         }],
         Vec::new(),
@@ -231,7 +232,7 @@ fn who_can_reply_never_exceeds_the_limit_even_with_an_overbound_req_id() {
 /// means. Matches after it must still be considered.
 #[test]
 fn partial_match_without_a_fitting_service_is_dropped_whole() {
-    let agent = |letter: char| format!("ed25519.{}", letter.to_string().repeat(32));
+    let agent = |letter: char| pq_id(u16::from(letter as u8));
     let full = |letter: char| ServiceMatch {
         agent_id: agent(letter),
         services: vec![ServiceSummary {

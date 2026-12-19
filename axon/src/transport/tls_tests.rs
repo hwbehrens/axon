@@ -81,6 +81,19 @@ fn verifier_supported_schemes_are_mldsa65_only() {
 }
 
 #[test]
+fn pqc_provider_restricts_kx_and_signature_verification_to_pure_pqc() {
+    let provider = pqc_crypto_provider();
+    let kx_names: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(kx_names, vec![NamedGroup::MLKEM768]);
+    assert_eq!(
+        provider
+            .signature_verification_algorithms
+            .supported_schemes(),
+        vec![SignatureScheme::ML_DSA_65]
+    );
+}
+
+#[test]
 fn cert_pubkey_extraction_rejects_trailing_bytes_and_noncanonical_spki() {
     let (_dir, identity) = gen_identity();
     let cert = identity.make_quic_certificate().expect("cert");

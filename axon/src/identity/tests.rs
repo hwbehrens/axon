@@ -111,6 +111,25 @@ fn cert_generation_matches_rfc9881_spki_and_rustls_signing_key() {
         rustls_spki.as_ref(),
         encode_mldsa65_spki(identity.public_key_bytes()).as_slice()
     );
+
+    // Verify the X.509v3 certificate's own ML-DSA-65 self-signature through
+    // rustls-webpki against itself as trust anchor.
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.cert_der.as_slice());
+    let ee = webpki::EndEntityCert::try_from(&cert_der).expect("parse self-signed cert");
+    let anchor = webpki::anchor_from_trusted_cert(&cert_der).expect("self trust anchor");
+    let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+        1_750_000_000,
+    ));
+    ee.verify_for_usage(
+        &[webpki::aws_lc_rs::ML_DSA_65],
+        &[anchor],
+        &[],
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    )
+    .expect("RFC 9881 ML-DSA-65 self-signature must verify cleanly");
 }
 
 #[test]

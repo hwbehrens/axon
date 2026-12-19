@@ -76,6 +76,7 @@ pub struct PeerStore {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredPeer {
     pub agent_id: AgentId,
     pub locators: Vec<PeerLocator>,

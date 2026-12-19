@@ -320,3 +320,23 @@ fn store_decode_accepts_literal_spec_fixture() {
     let encoded = serde_json::to_string(&decoded[0]).expect("encode stored peer");
     assert!(!encoded.contains("\"pubkey\"") && !encoded.contains("\"public_key\""));
 }
+
+#[test]
+fn store_decode_rejects_unknown_or_legacy_peer_fields() {
+    let agent_id = identity(8);
+    for extra_key in ["pubkey", "public_key", "unexpected"] {
+        let document = serde_json::json!({
+            "version": 1,
+            "peers": [{
+                "agent_id": agent_id.as_str(),
+                extra_key: "stale",
+                "locators": []
+            }]
+        });
+        let raw = serde_json::to_vec(&document).expect("encode");
+        assert!(
+            PeerStore::decode(&raw).is_err(),
+            "peer entry with unknown field '{extra_key}' must fail closed"
+        );
+    }
+}
