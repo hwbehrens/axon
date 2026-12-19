@@ -71,7 +71,10 @@ async fn send_notify_unidirectional() {
         .expect("timeout")
         .expect("recv");
     assert_eq!(received.kind, MessageKind::Message);
-    assert_eq!(received.from.as_deref(), Some(pair.id_a.agent_id()));
+    assert_eq!(
+        received.from.as_deref(),
+        Some(pair.id_a.agent_id().as_str())
+    );
 }
 
 #[tokio::test]

@@ -80,7 +80,6 @@ async fn ipc_partial_data_then_eof() {
                             peers_connected: 0,
                             messages_sent: 0,
                             messages_received: 0,
-                            crypto_policy: None,
                             req_id: None,
                         },
                     )
@@ -144,7 +143,6 @@ async fn ipc_invalid_utf8_closes_cleanly() {
                             peers_connected: 0,
                             messages_sent: 0,
                             messages_received: 0,
-                            crypto_policy: None,
                             req_id: None,
                         },
                     )

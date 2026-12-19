@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 
 use anyhow::Result;
 
-use axon::config::{AxonPaths, Config, CryptoPolicy};
+use axon::config::AxonPaths;
 use axon::peer_directory::PeerStore;
 
 use crate::app::doctor::{DoctorArgs, DoctorReport};
@@ -62,32 +62,13 @@ pub(in crate::app::doctor) async fn check_peer_store(
         _ => {}
     }
 
-    match PeerStore::new(paths.peers.clone())
-        .validate_with_scheme_counts()
-        .await
-    {
-        Ok((count, legacy_count)) => {
-            report.add_check(
-                "peer_store",
-                true,
-                false,
-                format!("peers.json parsed and validated ({count} enrolled peers)"),
-            );
-            let policy = Config::load(&paths.config)
-                .await
-                .map(|cfg| cfg.effective_crypto_policy(false))
-                .unwrap_or(CryptoPolicy::Hybrid);
-            if policy == CryptoPolicy::PqcOnly && legacy_count > 0 {
-                report.add_check(
-                    "pqc_policy",
-                    false,
-                    false,
-                    format!(
-                        "crypto_policy=pqc_only forbids classical peers, but {legacy_count} ed25519 peer(s) remain in peers.json; forget and re-enroll with pq1 tokens"
-                    ),
-                );
-            }
-        }
+    match PeerStore::new(paths.peers.clone()).validate().await {
+        Ok(count) => report.add_check(
+            "peer_store",
+            true,
+            false,
+            format!("peers.json parsed and validated ({count} enrolled peers)"),
+        ),
         Err(err) => report.add_check(
             "peer_store",
             false,

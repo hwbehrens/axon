@@ -20,8 +20,8 @@ use crate::transport::PairRequest;
 
 pub(super) const CANDIDATE_BROADCAST_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Queued candidate state: agent ID, public key, observed locators, source.
-pub(super) type PendingCandidate = (AgentId, String, Vec<String>, &'static str);
+/// Queued candidate state: agent ID, observed locators, source.
+pub(super) type PendingCandidate = (AgentId, Vec<String>, &'static str);
 
 /// Rate-limited candidate-broadcast queue: observations inside a rate window
 /// are queued (keyed by Agent ID, latest state per candidate) instead of
@@ -53,17 +53,15 @@ pub(super) async fn handle_pair_request(
     candidate_broadcast: &mut CandidateBroadcast,
 ) {
     let result = (|| -> Result<PeerObservation> {
-        let agent_id = AgentId::parse(&request.agent_id)?;
         let endpoint = request.addr.as_deref().and_then(|addr| addr.parse().ok());
         let id = ObservationId::new(format!(
             "handshake:{}:{}",
-            agent_id,
+            request.agent_id,
             request.addr.as_deref().unwrap_or("unknown")
         ))?;
         PeerObservation::new(
             id,
-            agent_id,
-            &request.pubkey,
+            request.agent_id,
             endpoint,
             None,
             ObservationSource::Handshake,
@@ -83,7 +81,7 @@ pub(super) async fn observe_and_publish(
     observation: PeerObservation,
     candidate_broadcast: &mut CandidateBroadcast,
 ) {
-    let agent_id = observation.identity.agent_id().clone();
+    let agent_id = observation.agent_id.clone();
     let source = match observation.source {
         ObservationSource::Mdns => "mdns",
         ObservationSource::Handshake => "handshake",
@@ -93,8 +91,7 @@ pub(super) async fn observe_and_publish(
         ObserveOutcome::CandidateAdded | ObserveOutcome::CandidateRefreshed => {
             if let Some(peer) = directory.get_candidate(&agent_id).await {
                 let candidate = (
-                    peer.identity.agent_id().clone(),
-                    peer.identity.public_key().to_string(),
+                    peer.agent_id,
                     peer.observed_endpoints
                         .iter()
                         .map(ToString::to_string)
@@ -125,9 +122,9 @@ pub(super) async fn flush_candidates(
     ipc: &IpcServer,
     candidates: impl Iterator<Item = PendingCandidate>,
 ) {
-    for (agent_id, public_key, locators, source) in candidates {
+    for (agent_id, locators, source) in candidates {
         if let Err(err) = ipc
-            .broadcast_peer_candidate(agent_id.as_str(), &public_key, locators, source)
+            .broadcast_peer_candidate(agent_id.as_str(), locators, source)
             .await
         {
             warn!(error = %err, "failed broadcasting peer candidate");

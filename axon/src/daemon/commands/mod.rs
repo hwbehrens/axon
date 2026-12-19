@@ -50,7 +50,6 @@ pub(crate) struct DaemonContext {
     pub(crate) transport: ConnectionManager,
     pub(crate) broker: RequestBroker,
     pub(crate) local_agent_id: AgentId,
-    pub(crate) local_pq_agent_id: AgentId,
     pub(crate) counters: Arc<Counters>,
     pub(crate) start: Instant,
     /// Runtime cache of connected peers' capability manifests (advisory).
@@ -59,20 +58,6 @@ pub(crate) struct DaemonContext {
     /// up to `MAX_INFLIGHT_WHO_CAN - 1` admitted queries wait and then answer
     /// cheaply from the freshly populated cache.
     pub(crate) who_can_gate: Arc<Mutex<()>>,
-}
-
-impl DaemonContext {
-    pub(super) fn is_local_agent(&self, agent_id: &AgentId) -> bool {
-        agent_id == &self.local_agent_id || agent_id == &self.local_pq_agent_id
-    }
-
-    pub(super) fn local_id_for_peer(&self, peer: &AgentId) -> &AgentId {
-        if peer.is_pqc() {
-            &self.local_pq_agent_id
-        } else {
-            &self.local_agent_id
-        }
-    }
 }
 
 /// Map typed directory failures onto instructive IPC error codes

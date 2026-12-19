@@ -8,8 +8,10 @@ use uuid::Uuid;
 use axon::ipc::{DaemonReply, IpcCommand, IpcErrorCode, PeerSummary, WhoamiInfo};
 use axon::message::{AgentId, Envelope, MessageKind};
 
-fn agent_id(hex: char) -> AgentId {
-    AgentId::parse(&format!("ed25519.{}", hex.to_string().repeat(32))).unwrap()
+const SAMPLE_PEER_A: &str = "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn agent_id(ch: char) -> AgentId {
+    AgentId::from_mldsa65_pubkey(&[ch as u8; axon::message::MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 fn make_envelope() -> Envelope {
@@ -30,14 +32,16 @@ fn make_envelope() -> Envelope {
 fn bench_ipc_command_parse(c: &mut Criterion) {
     let mut group = c.benchmark_group("ipc_command_parse");
 
-    let send_request = r#"{"cmd":"send","to":"ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"request","payload":{}}"#;
+    let send_request =
+        format!(r#"{{"cmd":"send","to":"{SAMPLE_PEER_A}","kind":"request","payload":{{}}}}"#);
     group.bench_function("send_request", |b| {
-        b.iter(|| serde_json::from_str::<IpcCommand>(black_box(send_request)).unwrap())
+        b.iter(|| serde_json::from_str::<IpcCommand>(black_box(&send_request)).unwrap())
     });
 
-    let send_message = r#"{"cmd":"send","to":"ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"message","payload":{}}"#;
+    let send_message =
+        format!(r#"{{"cmd":"send","to":"{SAMPLE_PEER_A}","kind":"message","payload":{{}}}}"#);
     group.bench_function("send_message", |b| {
-        b.iter(|| serde_json::from_str::<IpcCommand>(black_box(send_message)).unwrap())
+        b.iter(|| serde_json::from_str::<IpcCommand>(black_box(&send_message)).unwrap())
     });
 
     let peers_cmd = r#"{"cmd":"peers"}"#;
@@ -55,9 +59,10 @@ fn bench_ipc_command_parse(c: &mut Criterion) {
         b.iter(|| serde_json::from_str::<IpcCommand>(black_box(whoami_cmd)).unwrap())
     });
 
-    let invalid_send_kind = r#"{"cmd":"send","to":"ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"response","payload":{}}"#;
+    let invalid_send_kind =
+        format!(r#"{{"cmd":"send","to":"{SAMPLE_PEER_A}","kind":"response","payload":{{}}}}"#);
     group.bench_function("invalid_send_kind", |b| {
-        b.iter(|| serde_json::from_str::<IpcCommand>(black_box(invalid_send_kind)).is_err())
+        b.iter(|| serde_json::from_str::<IpcCommand>(black_box(&invalid_send_kind)).is_err())
     });
 
     let unknown_cmd = r#"{"cmd":"nonexistent"}"#;
@@ -106,8 +111,7 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
     let peers = DaemonReply::Peers {
         ok: true,
         peers: vec![PeerSummary {
-            agent_id: format!("ed25519.{}", "a".repeat(32)),
-            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            agent_id: SAMPLE_PEER_A.to_string(),
             trust: "enrolled",
             locators: vec!["127.0.0.1:7100".to_string()],
             status: "connected",
@@ -128,7 +132,6 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
         peers_connected: 2,
         messages_sent: 10,
         messages_received: 5,
-        crypto_policy: None,
         req_id: Some("req-4".to_string()),
     };
     group.bench_function("status", |b| {
@@ -138,10 +141,8 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
     let whoami = DaemonReply::Whoami {
         ok: true,
         info: WhoamiInfo {
-            agent_id: format!("ed25519.{}", "a".repeat(32)),
+            agent_id: SAMPLE_PEER_A.to_string(),
             public_key: "cHVia2V5".to_string(),
-            pq_agent_id: None,
-            crypto_policy: Some("hybrid".to_string()),
             name: Some("bench-agent".to_string()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: 321,
@@ -164,7 +165,7 @@ fn bench_daemon_reply_serialize(c: &mut Criterion) {
 
     let inbound = DaemonReply::InboundEvent {
         event: "inbound",
-        from: format!("ed25519.{}", "a".repeat(32)),
+        from: SAMPLE_PEER_A.to_string(),
         envelope: make_envelope(),
     };
     group.bench_function("inbound_event", |b| {
@@ -179,7 +180,7 @@ fn bench_ipc_fanout(c: &mut Criterion) {
 
     let inbound = DaemonReply::InboundEvent {
         event: "inbound",
-        from: format!("ed25519.{}", "a".repeat(32)),
+        from: SAMPLE_PEER_A.to_string(),
         envelope: make_envelope(),
     };
 

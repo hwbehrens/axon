@@ -18,9 +18,7 @@ use super::fixtures::make_transport_pair;
 use crate::config::AxonPaths;
 use crate::identity::Identity;
 use crate::message::{AgentId, Envelope, MessageKind};
-use crate::peer_directory::{
-    ObservationId, ObservationSource, PeerIdentity, PeerLocator, PeerObservation,
-};
+use crate::peer_directory::{ObservationId, ObservationSource, PeerLocator, PeerObservation};
 
 /// UDP sink that accepts datagrams and never answers, so a QUIC handshake to
 /// it can only time out. The caller keeps the socket alive as a blackhole.
@@ -65,9 +63,11 @@ async fn blackholed_endpoints_do_not_starve_a_live_configured_locator() {
     let configured_blackhole = sinks[1].local_addr().unwrap();
     assert!(observed_blackhole < configured_blackhole && configured_blackhole < live_addr);
 
-    let identity_b = PeerIdentity::from_public_key(pair.id_b.public_key_base64()).unwrap();
     pair.directory_a
-        .enroll(identity_b, vec![PeerLocator::Socket(configured_blackhole)])
+        .enroll(
+            agent_b.clone(),
+            vec![PeerLocator::Socket(configured_blackhole)],
+        )
         .await
         .expect("add blackholed configured locator");
     pair.directory_a
@@ -75,7 +75,6 @@ async fn blackholed_endpoints_do_not_starve_a_live_configured_locator() {
             PeerObservation::new(
                 ObservationId::new(format!("test:blackhole:{observed_blackhole}")).unwrap(),
                 agent_b.clone(),
-                pair.id_b.public_key_base64(),
                 Some(observed_blackhole),
                 None,
                 ObservationSource::Mdns,
@@ -112,12 +111,11 @@ async fn exhausted_budget_preserves_the_first_error() {
     let dir_c = tempdir().expect("tempdir c");
     let paths_c = AxonPaths::from_root(PathBuf::from(dir_c.path()));
     let id_c = Identity::load_or_generate(&paths_c).expect("identity c");
-    let agent_c = AgentId::parse(id_c.agent_id()).unwrap();
-    let identity_c = PeerIdentity::from_public_key(id_c.public_key_base64()).unwrap();
+    let agent_c = id_c.agent_id().clone();
     let sink = blackhole_udp();
     pair.directory_a
         .enroll(
-            identity_c,
+            agent_c.clone(),
             vec![PeerLocator::Socket(sink.local_addr().unwrap())],
         )
         .await
@@ -169,12 +167,11 @@ async fn message_dial_timeout_keeps_the_timeout_classification() {
     let dir_c = tempdir().expect("tempdir c");
     let paths_c = AxonPaths::from_root(PathBuf::from(dir_c.path()));
     let id_c = Identity::load_or_generate(&paths_c).expect("identity c");
-    let agent_c = AgentId::parse(id_c.agent_id()).unwrap();
-    let identity_c = PeerIdentity::from_public_key(id_c.public_key_base64()).unwrap();
+    let agent_c = id_c.agent_id().clone();
     let sink = blackhole_udp();
     pair.directory_a
         .enroll(
-            identity_c,
+            agent_c.clone(),
             vec![PeerLocator::Socket(sink.local_addr().unwrap())],
         )
         .await

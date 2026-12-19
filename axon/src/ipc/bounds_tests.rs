@@ -12,7 +12,6 @@ use crate::ipc::protocol::{
 fn peer(agent_id: &str, locators: Vec<String>) -> PeerSummary {
     PeerSummary {
         agent_id: agent_id.to_string(),
-        public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
         trust: "enrolled",
         locators,
         status: "connected",

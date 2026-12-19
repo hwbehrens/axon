@@ -443,47 +443,38 @@ fn doctor_fix_removes_dead_or_malformed_pid_record() {
 }
 
 #[test]
-fn doctor_flags_classical_peers_when_crypto_policy_is_pqc_only() {
+fn doctor_rejects_legacy_ed25519_peers_and_accepts_pq1_peers() {
     let root = tempdir().expect("tempdir");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("set perms");
     let paths = axon::config::AxonPaths::from_root(root.path().to_path_buf());
     let _identity = axon::identity::Identity::load_or_generate(&paths).expect("identity");
-    fs::write(&paths.config, "crypto_policy: pqc_only\n").expect("write config");
 
-    // Seed peers.json with one legacy ed25519 peer.
+    // Seed peers.json with a legacy ed25519 peer: must fail closed.
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "peers": [{
+            "agent_id": "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "locators": ["127.0.0.1:7100"]
+        }]
+    });
+    fs::write(&paths.peers, legacy_json.to_string()).expect("write legacy peers.json");
+
+    let output = run_doctor_json(root.path(), &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let report = parse_report(&output);
+    let store_check = check_by_name(&report, "peer_store");
+    assert_eq!(store_check["ok"], false);
+
+    // Replacing with a pq1 peer passes validation cleanly.
     let peer_root = tempdir().expect("peer tempdir");
     let peer_id = axon::identity::Identity::load_or_generate(&axon::config::AxonPaths::from_root(
         peer_root.path().to_path_buf(),
     ))
     .expect("peer identity");
-    let peers_json = serde_json::json!({
-        "version": 1,
-        "peers": [{
-            "agent_id": peer_id.agent_id(),
-            "pubkey": peer_id.public_key_base64(),
-            "locators": ["127.0.0.1:7100"]
-        }]
-    });
-    fs::write(&paths.peers, peers_json.to_string()).expect("write peers.json");
-
-    let output = run_doctor_json(root.path(), &[]);
-    assert_eq!(output.status.code(), Some(2));
-    let report = parse_report(&output);
-    let pqc_check = check_by_name(&report, "pqc_policy");
-    assert_eq!(pqc_check["ok"], false);
-    assert!(
-        pqc_check["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("ed25519"),
-        "{pqc_check}"
-    );
-
-    // Replacing with a pq1 fingerprint-pinned peer clears the check.
     let pq_peers_json = serde_json::json!({
         "version": 1,
         "peers": [{
-            "agent_id": peer_id.pq_agent_id(),
+            "agent_id": peer_id.agent_id(),
             "locators": ["127.0.0.1:7100"]
         }]
     });

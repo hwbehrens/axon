@@ -21,8 +21,8 @@ struct DirectoryMachine {
     root: TempDir,
     directory: PeerDirectory,
     store: PeerStore,
-    enrolled: BTreeMap<u64, PeerIdentity>,
-    candidates: BTreeMap<u64, PeerIdentity>,
+    enrolled: BTreeMap<u64, AgentId>,
+    candidates: BTreeMap<u64, AgentId>,
     /// Observation ID -> (owning peer seed, claimed endpoint port).
     live: BTreeMap<String, (u64, u16)>,
     locators: BTreeMap<u64, BTreeSet<String>>,
@@ -38,7 +38,7 @@ impl DirectoryMachine {
         let store = PeerStore::new(root.path().join("peers.json"));
         let directory = rt
             .block_on(PeerDirectory::load(
-                prop_identity(LOCAL_SEED).agent_id().clone(),
+                prop_identity(LOCAL_SEED),
                 PeerStore::new(root.path().join("peers.json")),
             ))
             .expect("load empty directory");
@@ -77,25 +77,14 @@ impl DirectoryMachine {
         }
     }
 
-    /// Ports currently claimed by two or more identities.
-    fn pin_map(&self) -> BTreeMap<String, String> {
-        self.enrolled
-            .values()
-            .map(|identity| {
-                (
-                    identity.agent_id().as_str().to_string(),
-                    identity.public_key().to_string(),
-                )
-            })
-            .collect()
+    fn pin_set(&self) -> BTreeSet<AgentId> {
+        self.enrolled.values().cloned().collect()
     }
 
     fn observation_for(&self, peer: u64, slot: u64, endpoint_port: u16) -> PeerObservation {
-        let identity = prop_identity(peer);
         PeerObservation::new(
             ObservationId::new(Self::observation_id(slot)).expect("valid observation id"),
-            identity.agent_id().clone(),
-            identity.public_key(),
+            prop_identity(peer),
             Some(format!("127.0.0.1:{endpoint_port}").parse().unwrap()),
             None,
             ObservationSource::Mdns,
@@ -214,10 +203,9 @@ impl DirectoryMachine {
     #[rule]
     fn enroll_candidate(&mut self, tc: TestCase) {
         let peer = tc.draw(gs::integers::<u64>().max_value(5));
-        let result = self.rt.block_on(
-            self.directory
-                .enroll_candidate(prop_identity(peer).agent_id()),
-        );
+        let result = self
+            .rt
+            .block_on(self.directory.enroll_candidate(&prop_identity(peer)));
         if self.candidates.contains_key(&peer) {
             let identity = result.expect("candidate enrollment succeeds");
             assert_eq!(identity, prop_identity(peer));
@@ -277,7 +265,7 @@ impl DirectoryMachine {
         self.locators.remove(&peer);
         let result = self
             .rt
-            .block_on(self.directory.remove_peer(prop_identity(peer).agent_id()));
+            .block_on(self.directory.remove_peer(&prop_identity(peer)));
         if was_enrolled {
             result.expect("revoking an enrolled peer succeeds");
             self.live.retain(|_, (owner, _)| *owner != peer);
@@ -294,7 +282,7 @@ impl DirectoryMachine {
         let pins = pins.read().expect("pin snapshot lock").as_ref().clone();
         assert_eq!(
             pins,
-            self.pin_map(),
+            self.pin_set(),
             "pin set diverged from enrolled trust bindings"
         );
     }
@@ -325,7 +313,7 @@ impl DirectoryMachine {
                 .collect();
             let targets = self
                 .rt
-                .block_on(self.directory.dial_targets(prop_identity(*seed).agent_id()));
+                .block_on(self.directory.dial_targets(&prop_identity(*seed)));
             let observed_targets: BTreeSet<u16> = targets
                 .iter()
                 .filter_map(|target| match target {
@@ -337,7 +325,7 @@ impl DirectoryMachine {
                 assert!(
                     observed_targets.contains(port),
                     "unconflicted endpoint {port} of {} must be dialable; got {observed_targets:?}",
-                    prop_identity(*seed).agent_id()
+                    prop_identity(*seed)
                 );
             }
             for target in &targets {
@@ -375,15 +363,15 @@ impl DirectoryMachine {
             state.candidate_count() <= MAX_CANDIDATE_PEERS,
             "candidate bound exceeded"
         );
-        for peer in state.enrolled.values() {
+        for locators in state.enrolled.values() {
             assert!(
-                peer.locators.len() <= MAX_LOCATORS_PER_PEER,
+                locators.len() <= MAX_LOCATORS_PER_PEER,
                 "enrolled locator bound exceeded"
             );
         }
         let mut counts = BTreeMap::<&AgentId, usize>::new();
         for obs in state.observations.values() {
-            *counts.entry(obs.identity.agent_id()).or_default() += 1;
+            *counts.entry(&obs.agent_id).or_default() += 1;
         }
         for count in counts.values() {
             assert!(
@@ -396,16 +384,16 @@ impl DirectoryMachine {
     /// Durable intent always equals the live enrolled set.
     #[invariant(always_run)]
     fn durable_intent_matches_live_authority(&self, _tc: TestCase) {
-        let stored: BTreeMap<String, String> = self
+        let stored: BTreeSet<AgentId> = self
             .rt
             .block_on(self.store.load())
             .expect("durable store stays readable")
             .into_iter()
-            .map(|peer| (peer.agent_id.as_str().to_string(), peer.public_key))
+            .map(|peer| peer.agent_id)
             .collect();
         assert_eq!(
             stored,
-            self.pin_map(),
+            self.pin_set(),
             "durable peer intent diverged from the live authority"
         );
     }
@@ -416,7 +404,7 @@ impl DirectoryMachine {
         let reloaded = self
             .rt
             .block_on(PeerDirectory::load(
-                prop_identity(LOCAL_SEED).agent_id().clone(),
+                prop_identity(LOCAL_SEED),
                 PeerStore::new(self.root.path().join("peers.json")),
             ))
             .expect("reload persisted directory");
@@ -424,7 +412,7 @@ impl DirectoryMachine {
         let restored = reloaded_pins.read().expect("pin snapshot lock").clone();
         assert_eq!(
             *restored,
-            self.pin_map(),
+            self.pin_set(),
             "restart did not restore durable TLS pins"
         );
     }

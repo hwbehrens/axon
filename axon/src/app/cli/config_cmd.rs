@@ -1,9 +1,7 @@
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, anyhow};
-use axon::config::{
-    AxonPaths, CryptoPolicy, PersistedConfig, load_persisted_config, save_persisted_config,
-};
+use axon::config::{AxonPaths, PersistedConfig, load_persisted_config, save_persisted_config};
 use axon::peer_directory::PeerLocator;
 use clap::{ArgGroup, Args, ValueEnum};
 use serde_json::{Map, Value, json};
@@ -16,8 +14,6 @@ pub enum ConfigKey {
     /// the historical hyphenated CLI spelling stays accepted as an alias.
     #[value(name = "advertise_addr", alias = "advertise-addr")]
     AdvertiseAddr,
-    #[value(name = "crypto_policy", alias = "crypto-policy")]
-    CryptoPolicy,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -140,7 +136,6 @@ fn key_display_name(key: ConfigKey) -> &'static str {
         ConfigKey::Name => "name",
         ConfigKey::Port => "port",
         ConfigKey::AdvertiseAddr => "advertise_addr",
-        ConfigKey::CryptoPolicy => "crypto_policy",
     }
 }
 
@@ -149,9 +144,6 @@ fn get_value(config: &PersistedConfig, key: ConfigKey) -> Option<String> {
         ConfigKey::Name => config.name.clone(),
         ConfigKey::Port => config.port.map(|value| value.to_string()),
         ConfigKey::AdvertiseAddr => config.advertise_addr.clone(),
-        ConfigKey::CryptoPolicy => config
-            .crypto_policy
-            .map(|policy| policy.as_str().to_string()),
     }
 }
 
@@ -180,10 +172,6 @@ fn apply_set(config: &mut PersistedConfig, key: ConfigKey, value: &str) -> Resul
                 .with_context(|| format!("invalid advertise_addr '{value}'"))?;
             config.advertise_addr = Some(parsed.to_string());
         }
-        ConfigKey::CryptoPolicy => {
-            let policy: CryptoPolicy = value.parse()?;
-            config.crypto_policy = Some(policy);
-        }
     }
     // Refuse to persist a document that a fresh `Config::load` would reject
     // (e.g. an invalid pre-existing sibling key being carried through a set).
@@ -196,7 +184,6 @@ fn unset_value(config: &mut PersistedConfig, key: ConfigKey) {
         ConfigKey::Name => config.name = None,
         ConfigKey::Port => config.port = None,
         ConfigKey::AdvertiseAddr => config.advertise_addr = None,
-        ConfigKey::CryptoPolicy => config.crypto_policy = None,
     }
 }
 
@@ -211,9 +198,6 @@ fn render_list_text(config: &PersistedConfig) -> String {
     if let Some(addr) = &config.advertise_addr {
         lines.push(format!("advertise_addr={addr}"));
     }
-    if let Some(policy) = config.crypto_policy {
-        lines.push(format!("crypto_policy={policy}"));
-    }
     lines.join("\n")
 }
 
@@ -227,9 +211,6 @@ fn render_list_json(config: &PersistedConfig) -> Result<String> {
     }
     if let Some(addr) = &config.advertise_addr {
         map.insert("advertise_addr".to_string(), json!(addr));
-    }
-    if let Some(policy) = config.crypto_policy {
-        map.insert("crypto_policy".to_string(), json!(policy.as_str()));
     }
 
     serde_json::to_string_pretty(&Value::Object(map)).context("failed to encode config list JSON")

@@ -11,7 +11,7 @@ use super::{
 };
 
 fn sample_agent_id() -> AgentId {
-    AgentId::parse("ed25519.00000000000000000000000000000000").unwrap()
+    AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
 }
 
 #[test]
@@ -74,7 +74,7 @@ async fn send_typed_rejects_oversized_command() {
 fn unsolicited_event_detection_uses_event_key_without_ok() {
     assert!(is_unsolicited_event(&json!({"event": "inbound"})));
     assert!(is_unsolicited_event(
-        &json!({"event": "pair_request", "agent_id": "ed25519.abc"})
+        &json!({"event": "pair_request", "agent_id": "pq1.abc"})
     ));
     assert!(!is_unsolicited_event(&json!({"ok": true})));
     assert!(!is_unsolicited_event(

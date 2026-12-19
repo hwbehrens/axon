@@ -3,9 +3,12 @@ use clap::error::ErrorKind;
 
 #[test]
 fn parse_agent_id_arg_normalizes_case() {
-    let parsed = parse_agent_id_arg("ED25519.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    let parsed = parse_agent_id_arg("PQ1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
         .expect("mixed/upper case should parse");
-    assert_eq!(parsed, "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(
+        parsed,
+        "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
 }
 
 #[test]
@@ -53,11 +56,7 @@ fn identity_flags_parse_json_and_addr() {
     let cli = Cli::try_parse_from(["axon", "identity", "--json", "--addr", "10.0.0.7:7100"])
         .expect("parse identity flags");
     match cli.command {
-        Commands::Identity {
-            json,
-            addr,
-            legacy: false,
-        } => {
+        Commands::Identity { json, addr } => {
             assert!(json);
             assert_eq!(addr.as_deref(), Some("10.0.0.7:7100"));
         }
@@ -82,7 +81,7 @@ fn request_command_parses_timeout() {
         "request",
         "--timeout",
         "9",
-        "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "hello",
     ])
     .expect("parse request");
@@ -93,7 +92,10 @@ fn request_command_parses_timeout() {
             timeout,
             message,
         } => {
-            assert_eq!(agent_id, "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            assert_eq!(
+                agent_id,
+                "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
             assert_eq!(timeout, 9);
             assert_eq!(message, "hello");
         }
@@ -106,7 +108,7 @@ fn send_subcommand_is_not_accepted() {
     let err = Cli::try_parse_from([
         "axon",
         "send",
-        "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "hello",
     ])
     .expect_err("send should be unknown");
@@ -165,22 +167,4 @@ fn build_log_filter_honors_rust_log_directives_and_cli_verbosity() {
 
     let fallback = build_log_filter(1, false, Some("not===valid"));
     assert_eq!(fallback.default_level(), Some(LevelFilter::DEBUG));
-}
-
-#[test]
-fn daemon_pqc_only_flag_parses() {
-    let default = Cli::try_parse_from(["axon", "daemon"]).expect("default daemon");
-    assert!(matches!(
-        default.command,
-        Commands::Daemon {
-            pqc_only: false,
-            ..
-        }
-    ));
-
-    let strict = Cli::try_parse_from(["axon", "daemon", "--pqc-only"]).expect("pqc-only daemon");
-    assert!(matches!(
-        strict.command,
-        Commands::Daemon { pqc_only: true, .. }
-    ));
 }

@@ -46,7 +46,7 @@ async fn send(
     timeout_secs: Option<u64>,
     ref_id: Option<Uuid>,
 ) -> std::result::Result<(Uuid, Option<Envelope>), CommandFailure> {
-    if ctx.is_local_agent(&to) {
+    if to == ctx.local_agent_id {
         return Err(CommandFailure::new(
             IpcErrorCode::SelfSend,
             IpcErrorCode::SelfSend.message(),
@@ -60,7 +60,7 @@ async fn send(
     }
     let timeout = send_timeout(kind, timeout_secs)?;
     let mut envelope = Envelope::new(
-        ctx.local_id_for_peer(&to).clone(),
+        ctx.local_agent_id.clone(),
         to.clone(),
         kind.as_message_kind(),
         payload,

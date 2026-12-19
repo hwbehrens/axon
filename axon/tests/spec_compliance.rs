@@ -24,11 +24,11 @@ mod wire_format;
 // =========================================================================
 
 pub(crate) fn agent_a() -> AgentId {
-    AgentId::parse("ed25519.a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8").unwrap()
+    AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
 }
 
 pub(crate) fn agent_b() -> AgentId {
-    AgentId::parse("ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3").unwrap()
+    AgentId::parse("pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba").unwrap()
 }
 
 pub(crate) fn to_json(env: &Envelope) -> Value {

@@ -52,8 +52,8 @@ fn id_is_uuid_v4() {
 fn unknown_envelope_fields_ignored() {
     let raw = r#"{
         "id": "6fc0ec4f-e59f-4bea-9d57-0d9fdd1108f1",
-        "from": "ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "to": "ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "from": "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "to": "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
         "kind": "message",
         "payload": {"topic": "meta.status", "data": {}},
         "extra_field": "should be ignored",

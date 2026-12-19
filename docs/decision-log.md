@@ -8,6 +8,7 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 
 | ID | Date | Subsystem | Title |
 |---|---|---|---|
+| DEC-038 | 2026-12-19 | transport, identity, message, peer_directory, peer_token, discovery, ipc, cli, doctor, deps, spec | Cut over to pure post-quantum `axon/2` (`ML-KEM-768` + `ML-DSA-65`) natively on `aws-lc-rs`, removing legacy `axon/1` / `ed25519.*` / `CryptoPolicy` / `pqc_kx` / `hybrid_tls` / `rcgen` / `ring` / `ml-kem` / `ml-dsa` (supersedes DEC-029, DEC-037) |
 | DEC-037 | 2026-12-18 | transport, identity, message, peer_directory, peer_token, discovery, ipc, cli, doctor, spec | Full-stack pure-Rust hybrid PQC (`X25519MLKEM768` FIPS 203 + composite Ed25519/ML-DSA-65 FIPS 204, 256-bit `pq1` fingerprint pinning, dual-stack `axon/2` + `axon/1`, `crypto_policy: pqc_only` sunset toggle) |
 | DEC-036 | 2026-12-18 | peer_directory, ipc, request_broker, daemon, transport, identity, deps | Make invariants structural and unify crypto/X.509/logging on `ring`, `rustls-webpki`, and `Targets` (163 → 124 crates, 4.47 MiB binary, 4.77 MiB idle RSS) |
 | DEC-035 | 2026-12-18 | repo, docs, ci | Right-size agent plumbing and ceremony: retire rubrics/prompts/plans/agent-index/llms.txt/nested AGENTS and score/line-count CI gates; keep invariants in Rust module docs |
@@ -49,6 +50,12 @@ Each entry: ID, date, subsystem, one-paragraph summary covering motivation, deci
 ---
 
 ## Entries
+
+### DEC-038: Pure post-quantum `axon/2` (`ML-KEM-768` + `ML-DSA-65`) natively on `aws-lc-rs` (supersedes DEC-029, DEC-037)
+
+Date: 2026-12-19 | Subsystem: transport, identity, message, peer_directory, peer_token, discovery, ipc, cli, doctor, deps, spec
+
+AXON cuts over directly to pure post-quantum cryptography on `axon/2` — removing the classical `axon/1` / `ed25519.*` / `X25519` fallback stack, the `CryptoPolicy` transition toggle, and composite hybrid glue — and adopts `rustls`'s native `aws-lc-rs` provider (`rustls 0.23.46` / `aws-lc-rs 1.20.0`), which provides `NamedGroup::MLKEM768` (`0x0201`, FIPS 203), `SignatureScheme::ML_DSA_65` (`0x0905`, FIPS 204), `PqdsaKeyPair::from_seed` / `to_pkcs8v1`, and `rustls-webpki` ML-DSA-65 verification out of the box. **(1) Removed modules & crates:** deleted `transport/pqc_kx.rs`, `transport/hybrid_tls.rs`, and all legacy `axon/1` TLS verifiers/resolvers (`DualCertResolver`, `PeerCertVerifier`, `build_legacy_client_config`), replacing `identity/hybrid_cert.rs` with a ~175-line RFC 9881 (`id-ml-dsa-65`, OID `2.16.840.1.101.3.4.3.18`) DER certificate builder (`identity/pqc_cert.rs`). Dropped `rcgen`, `ring`, `ml-kem`, and `ml-dsa` (net dependency drop across `Cargo.lock` with 0 RustSec advisories on both `axon/` and `axon/fuzz/`). **(2) Collapsed data model & single local identity:** because `pq1.<52 base32>` commits to full 256-bit `SHA-256("axon-pq1-mldsa65-v1\0" || mldsa65_pk)`, removed `PeerIdentity`, `StoredPeer.public_key`, `PairRequest.pubkey`, `DecodedPeerToken.pubkey`, `PeerSummary.public_key`, `PeerCandidateEvent.public_key`, and dead `IpcErrorCode::PeerConflict`; shrunk `PinningSnapshot` from `Arc<BTreeMap<String, String>>` to `Arc<BTreeSet<AgentId>>` (eliminating per-handshake base64 encoding in TLS verification); collapsed dual `local_agent_id`/`local_pq_agent_id` routing back to one `AgentId` everywhere (also closing dual-ID stamping mismatches in `RequestBroker` and `capabilities::pull_manifest`); and reduced on-disk identity storage from four files back to two (`identity.key` 32-byte seed + `identity.pub` 1,952-byte verifying key). **(3) Trade-off & baseline:** reintroduces `aws-lc-sys` C build (superseding DEC-029's ring-only constraint) and drops classical hybrid fallback; release baseline on macOS arm64 (`rustc 1.100.1`) measures 4.88 MiB binary, 5.39 MiB idle RSS (`--disable-mdns`), and 6.23 MiB idle RSS (mDNS enabled) at 0.0% idle CPU.
 
 ### DEC-037: Full-stack pure-Rust hybrid PQC (`X25519MLKEM768` + composite Ed25519/ML-DSA-65) with `pqc_only` sunset toggle
 

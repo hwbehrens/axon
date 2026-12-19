@@ -1,6 +1,6 @@
 # AXON — Agent eXchange Over Network
 
-Rust QUIC-based local agent-to-agent messaging daemon and CLI with Ed25519 identity, mDNS candidate discovery, and Unix socket IPC.
+Rust QUIC-based local agent-to-agent messaging daemon and CLI with post-quantum ML-DSA-65 / ML-KEM-768 identity and mTLS, mDNS candidate discovery, and Unix socket IPC.
 
 ## Authority
 
@@ -22,8 +22,8 @@ Subsystem-specific concurrency and dependency invariants are documented in `//!`
 
 ## Load-Bearing Invariants
 
-- **Agent ID derivation:** Hybrid PQC (`pq1.<52 lowercase base32>`) commits to full 256-bit `SHA-256("axon-pq1-identity-v1\0" || ed25519_pk || mldsa65_pk)` (128-bit quantum preimage resistance); legacy `ed25519.<32 lowercase hex>` commits to the first 16 bytes of `SHA-256(ed25519_pk)`. Authenticated peer identity always comes from the verified TLS certificate, never wire claims.
-- **Hybrid PQC & `CryptoPolicy`:** `axon/2` connections strictly require `X25519MLKEM768` (FIPS 203) + composite Ed25519 + ML-DSA-65 (FIPS 204) TLS 1.3 authentication. Under `crypto_policy: pqc_only` (`--pqc-only`), classical `axon/1` / `X25519` / `ed25519.*` peers are rejected at enrollment, discovery, dial, and accept time.
+- **Agent ID derivation:** `pq1.<52 lowercase base32>` commits to full 256-bit `SHA-256("axon-pq1-mldsa65-v1\0" || mldsa65_pk)` (128-bit quantum preimage resistance). Authenticated peer identity always comes from the verified TLS certificate, never wire claims.
+- **Pure PQC mTLS (`axon/2`):** Every QUIC connection strictly requires `ML-KEM-768` (`0x0201`, FIPS 203) key exchange and RFC 9881 `ML-DSA-65` (`0x0905`, FIPS 204) mutual TLS 1.3 authentication backed natively by `aws-lc-rs`, with no classical fallback or `axon/1` compatibility layer.
 - **Intentional peer pinning:** mDNS creates untrusted candidates only; explicit IPC enrollment (`add_peer`) is the sole path into TLS pinning. Revocation persists `peers.json` before transport teardown via `ConnectionManager::revoke_peer`.
 - **Locator conflicts fail closed:** conflicting observations are quarantined and never dialed; address reuse never evicts a trusted identity.
 - **Connection generations & capabilities:** each peer has one active QUIC slot; losers are closed, stale attempt/teardown outcomes cannot clear a newer generation, and remote `ManifestCache` entries are scoped to `(AgentId, ConnectionId)`.

@@ -2,11 +2,11 @@ use super::*;
 use serde_json::json;
 
 fn agent_a() -> AgentId {
-    AgentId::parse("ed25519.a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4").unwrap()
+    AgentId::from_mldsa65_pubkey(&[1u8; MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 fn agent_b() -> AgentId {
-    AgentId::parse("ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3").unwrap()
+    AgentId::from_mldsa65_pubkey(&[2u8; MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 #[test]
@@ -106,11 +106,11 @@ use proptest::prelude::*;
 proptest! {
     #[test]
     fn response_always_links_request(
-        from_hex in "[0-9a-f]{32}",
-        to_hex in "[0-9a-f]{32}",
+        from_b32 in "[a-z2-7]{51}[aq]",
+        to_b32 in "[a-z2-7]{51}[aq]",
     ) {
-        let from_id = AgentId::parse(&format!("ed25519.{from_hex}")).unwrap();
-        let to_id = AgentId::parse(&format!("ed25519.{to_hex}")).unwrap();
+        let from_id = AgentId::parse(&format!("pq1.{from_b32}")).unwrap();
+        let to_id = AgentId::parse(&format!("pq1.{to_b32}")).unwrap();
         let req = Envelope::new(from_id, to_id.clone(), MessageKind::Request, json!({"q":"?"}));
         let resp = Envelope::response_to(&req, to_id, MessageKind::Response, json!({}));
         prop_assert_eq!(resp.ref_id, Some(req.id));
@@ -299,29 +299,30 @@ fn owned_of(s: &str) -> String {
 
 #[test]
 fn agent_id_string_comparisons_are_exact() {
-    let agent_id = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
+    let borrowed = "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let wrong = "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba";
+    let agent_id = AgentId::parse(borrowed).unwrap();
 
     // Typed bindings pin each impl: &str, String, and unsized str.
-    let borrowed: &str = "ed25519.0123456789abcdef0123456789abcdef";
     let owned: String = borrowed.to_owned();
     assert!(agent_id == *borrowed);
     assert!(agent_id == borrowed, "&str comparison");
     assert!(agent_id == owned, "String comparison");
 
-    let wrong_owned: String = "ed25519.ffffffffffffffffffffffffffffffff".to_owned();
+    let wrong_owned: String = wrong.to_owned();
     assert!(
         agent_id != owned_of(&wrong_owned),
         "String comparison is exact"
     );
 
-    assert!(agent_id != *"ed25519.ffffffffffffffffffffffffffffffff");
+    assert!(agent_id != *wrong);
     assert!(
-        agent_id != "ED25519.0123456789ABCDEF0123456789ABCDEF",
+        agent_id != borrowed.to_ascii_uppercase().as_str(),
         "comparison is against the canonical lowercase form"
     );
     assert_eq!(
         agent_id.as_ref(),
-        "ed25519.0123456789abcdef0123456789abcdef",
+        borrowed,
         "as_ref exposes the canonical form"
     );
 }
@@ -330,7 +331,7 @@ fn agent_id_string_comparisons_are_exact() {
 fn agent_id_borrow_supports_str_keyed_lookup() {
     use std::collections::HashMap;
 
-    let agent_id = AgentId::parse("ed25519.0123456789abcdef0123456789abcdef").unwrap();
+    let agent_id = agent_a();
     let mut registry = HashMap::new();
     registry.insert(agent_id.clone(), 1u8);
 
@@ -343,11 +344,8 @@ fn agent_id_borrow_supports_str_keyed_lookup() {
 
 #[test]
 fn pq1_agent_id_derivation_parsing_and_canonical_base32() {
-    let ed = [0x11u8; 32];
-    let mldsa = [0x22u8; 1952];
-    let pq = AgentId::from_hybrid_pubkey_bytes(&ed, &mldsa).expect("derive pq1 id");
-    assert_eq!(pq.scheme(), IdentityScheme::Pq1);
-    assert!(pq.is_pqc());
+    let mldsa = [0x22u8; MLDSA65_PUBKEY_LEN];
+    let pq = AgentId::from_mldsa65_pubkey(&mldsa).expect("derive pq1 id");
     assert!(pq.as_str().starts_with("pq1."));
     assert_eq!(pq.as_str().len(), 4 + 52);
 
@@ -355,11 +353,8 @@ fn pq1_agent_id_derivation_parsing_and_canonical_base32() {
     let upper = pq.as_str().to_ascii_uppercase();
     assert_eq!(AgentId::parse(&upper).expect("parse upper pq1"), pq);
 
-    // Concatenated blob derivation produces identical ID.
-    let mut blob = Vec::with_capacity(HYBRID_ED25519_MLDSA65_PUBKEY_LEN);
-    blob.extend_from_slice(&ed);
-    blob.extend_from_slice(&mldsa);
-    assert_eq!(AgentId::from_hybrid_pubkey_blob(&blob).unwrap(), pq);
+    // Wrong key length is rejected.
+    assert!(AgentId::from_mldsa65_pubkey(&[0u8; 32]).is_err());
 
     // Non-canonical trailing padding bits (final char with bottom 4 bits != 0,
     // e.g. 'b' = 1) MUST be rejected so every 256-bit digest has one string.
@@ -371,8 +366,10 @@ fn pq1_agent_id_derivation_parsing_and_canonical_base32() {
         "non-canonical base32 padding bits must be rejected"
     );
 
-    // Wrong lengths and invalid alphabet chars (0, 1, 8, 9) must fail.
+    // Wrong lengths, legacy ed25519 prefix, and invalid alphabet chars (0, 1, 8, 9) must fail.
     assert!(AgentId::parse("pq1.short").is_err());
+    assert!(AgentId::parse("ed25519.aabbccddeeff00112233445566778899").is_err());
+    assert!(AgentId::parse("rsa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
     let mut bad_char = pq.as_str().to_string();
     bad_char.replace_range(4..5, "8");
     assert!(AgentId::parse(&bad_char).is_err());
@@ -420,7 +417,7 @@ fn envelope_equality_compares_every_field() {
     );
     assert_ne!(
         base,
-        with(|e| e.to = Some(AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap())),
+        with(|e| e.to = Some(AgentId::from_mldsa65_pubkey(&[9u8; MLDSA65_PUBKEY_LEN]).unwrap())),
         "to participates in equality"
     );
 }
@@ -443,35 +440,6 @@ fn unidirectional_streams_reject_request_and_response_kinds() {
     assert!(MessageKind::unknown("future-kind").is_allowed_on_unidirectional());
     assert!(!MessageKind::Request.is_allowed_on_unidirectional());
     assert!(!MessageKind::Response.is_allowed_on_unidirectional());
-}
-
-#[test]
-fn agent_id_parse_enforces_prefix_and_hex_shape() {
-    let parsed = AgentId::parse("ED25519.AABBCCDDEEFF00112233445566778899").unwrap();
-    assert_eq!(
-        parsed.as_str(),
-        "ed25519.aabbccddeeff00112233445566778899",
-        "prefix and hex are canonicalized to lowercase"
-    );
-
-    // Wrong prefix is rejected before hex validation.
-    assert!(AgentId::parse("rsa.aabbccddeeff00112233445566778899").is_err());
-    // Wrong length: both shorter and longer.
-    assert!(AgentId::parse("ed25519.aabb").is_err());
-    assert!(AgentId::parse("ed25519.aabbccddeeff00112233445566778899aabb").is_err());
-    // Right length but non-hex characters — the || in parse must not
-    // degrade to &&, or this input would be accepted.
-    assert!(AgentId::parse("ed25519.zzbbccddeeff00112233445566778899").is_err());
-}
-
-#[test]
-fn matches_pubkey_base64_reports_binding_truthfully() {
-    let key = STANDARD.encode([7u8; 32]);
-    let matching = AgentId::from_pubkey_base64(&key).unwrap();
-
-    assert!(matching.matches_pubkey_base64(&key).unwrap());
-    let other_key = STANDARD.encode([8u8; 32]);
-    assert!(!matching.matches_pubkey_base64(&other_key).unwrap());
 }
 
 #[test]

@@ -11,8 +11,7 @@ use super::*;
 #[tokio::test]
 async fn revocation_cleans_observations_that_raced_the_snapshot() {
     let (_root, directory) = directory().await;
-    let remote = identity(32);
-    let agent_id = remote.agent_id().clone();
+    let agent_id = identity(32);
 
     directory
         .observe(observation(32, "mdns:raced:a", "127.0.0.1:7400"))
@@ -31,7 +30,7 @@ async fn revocation_cleans_observations_that_raced_the_snapshot() {
     state.observations.insert(
         raced_id.clone(),
         LiveObservation {
-            identity: remote.clone(),
+            agent_id: agent_id.clone(),
             endpoint: None,
             display_name: None,
             observed_at: std::time::Instant::now(),
@@ -61,9 +60,9 @@ async fn concurrent_observation_during_revocation_leaves_no_ghosts() {
     for round in 0..25u8 {
         let (_root, directory) = directory().await;
         let seed = 33 + round;
-        let agent_id = identity(seed).agent_id().clone();
+        let agent_id = identity(seed);
         directory
-            .enroll(identity(seed), Vec::new())
+            .enroll(agent_id.clone(), Vec::new())
             .await
             .expect("enroll");
         directory
@@ -98,7 +97,7 @@ async fn persistent_edit_commits_without_an_awaiter() {
     directory
         .observe(observation(60, "mdns:detached", "127.0.0.1:7600"))
         .await;
-    let agent_id = identity(60).agent_id().clone();
+    let agent_id = identity(60);
 
     // Fire the transaction worker and DROP the join handle: the caller's
     // future is gone (timeout, shutdown race), yet save-plus-apply must
@@ -119,12 +118,10 @@ async fn persistent_edit_commits_without_an_awaiter() {
     );
 
     // The detached worker persisted too, not just applied in memory.
-    let reloaded = PeerDirectory::load(
-        identity(99).agent_id().clone(),
-        PeerStore::new(root.path().join("peers.json")),
-    )
-    .await
-    .expect("reload");
+    let reloaded =
+        PeerDirectory::load(identity(99), PeerStore::new(root.path().join("peers.json")))
+            .await
+            .expect("reload");
     assert!(
         reloaded.get_enrolled(&agent_id).await.is_some(),
         "detached worker must have durably persisted the enrollment"
@@ -135,16 +132,13 @@ async fn persistent_edit_commits_without_an_awaiter() {
 async fn save_failure_leaves_memory_and_disk_consistent() {
     let root = tempfile::tempdir().expect("tempdir");
     let store_path = root.path().join("peers.json");
-    let directory = PeerDirectory::load(
-        identity(99).agent_id().clone(),
-        PeerStore::new(store_path.clone()),
-    )
-    .await
-    .expect("load");
+    let directory = PeerDirectory::load(identity(99), PeerStore::new(store_path.clone()))
+        .await
+        .expect("load");
     directory
         .observe(observation(61, "mdns:failing-save", "127.0.0.1:7700"))
         .await;
-    let agent_id = identity(61).agent_id().clone();
+    let agent_id = identity(61);
 
     // Failure injection: squat the store path with a directory so the
     // atomic rename inside `save` fails BEFORE any new content lands
@@ -173,7 +167,7 @@ async fn idempotent_re_enrollment_skips_disk_persistence() {
     let root = tempfile::tempdir().expect("tempdir");
     let pause = std::sync::Arc::new(SavePause::default());
     let store = PeerStore::with_save_pause(root.path().join("peers.json"), pause.clone());
-    let directory = PeerDirectory::load(identity(99).agent_id().clone(), store)
+    let directory = PeerDirectory::load(identity(99), store)
         .await
         .expect("load");
 
@@ -196,7 +190,7 @@ async fn idempotent_re_enrollment_skips_disk_persistence() {
 
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        directory.enroll_candidate(peer.agent_id()),
+        directory.enroll_candidate(&peer),
     )
     .await
     .expect("idempotent enroll_candidate must not enter PeerStore::save")
@@ -211,12 +205,11 @@ async fn concurrent_edits_leave_disk_equal_to_memory() {
     for seed in 62..70u8 {
         let directory = directory.clone();
         tasks.push(tokio::spawn(async move {
-            let identity = identity(seed);
-            let agent_id = identity.agent_id().clone();
+            let agent_id = identity(seed);
             for round in 0..4u32 {
                 directory
                     .enroll(
-                        identity.clone(),
+                        agent_id.clone(),
                         vec![
                             PeerLocator::parse(&format!("127.0.0.1:{}", 8100 + seed as u16))
                                 .expect("locator"),

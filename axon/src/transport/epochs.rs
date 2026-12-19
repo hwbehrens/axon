@@ -103,7 +103,7 @@ impl EnrollmentEpochs {
                 return false;
             }
             pins.read()
-                .map(|pins| pins.contains_key(peer.as_str()))
+                .map(|pins| pins.contains(&peer))
                 .unwrap_or(false)
         }
     }

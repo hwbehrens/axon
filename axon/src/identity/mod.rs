@@ -1,4 +1,4 @@
-mod hybrid_cert;
+mod pqc_cert;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -7,32 +7,25 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{KeyPair as AwsKeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ml_dsa::{ExpandedSigningKey, MlDsa65};
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair as RingKeyPair};
 use zeroize::Zeroizing;
 
 use crate::config::AxonPaths;
-use crate::message::AgentId;
+use crate::message::{AgentId, MLDSA65_PUBKEY_LEN};
 
-pub use hybrid_cert::{
-    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HYBRID_SIG_LEN, HYBRID_SPKI_PREFIX, HybridPublicKey,
-    MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN, encode_hybrid_spki, extract_hybrid_pubkey_from_cert_der,
-    extract_subject_dn_from_cert_der,
+pub use pqc_cert::{
+    MLDSA65_SIG_LEN, MLDSA65_SPKI_PREFIX, encode_mldsa65_spki,
+    extract_mldsa65_pubkey_from_cert_der, extract_subject_dn_from_cert_der,
 };
 
 #[derive(Clone)]
 pub struct Identity {
     seed: Zeroizing<[u8; 32]>,
-    public_key: [u8; 32],
-    agent_id: String,
+    public_key: [u8; MLDSA65_PUBKEY_LEN],
+    agent_id: AgentId,
     public_key_base64: String,
-    mldsa_seed: Zeroizing<[u8; 32]>,
-    mldsa_public_key: [u8; MLDSA65_PUBKEY_LEN],
-    pq_agent_id: String,
-    hybrid_public_key_base64: String,
 }
 
 // Deliberately redact private seeds so key material never leaks into logs or
@@ -41,8 +34,6 @@ impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
             .field("agent_id", &self.agent_id)
-            .field("pq_agent_id", &self.pq_agent_id)
-            .field("public_key_base64", &self.public_key_base64)
             .finish_non_exhaustive()
     }
 }
@@ -55,119 +46,50 @@ pub struct QuicCertificate {
     pub key_der: Zeroizing<Vec<u8>>,
 }
 
-/// Ephemeral self-signed composite Ed25519 + ML-DSA-65 X.509v3 certificate
-/// paired with the zeroizable private signing seeds needed by TLS 1.3.
-#[derive(Clone)]
-pub struct HybridQuicCertificate {
-    pub cert_der: Vec<u8>,
-    pub ed25519_seed: Zeroizing<[u8; 32]>,
-    pub ed25519_pubkey: [u8; ED25519_PUBKEY_LEN],
-    pub mldsa65_seed: Zeroizing<[u8; 32]>,
-    pub mldsa65_pubkey: [u8; MLDSA65_PUBKEY_LEN],
-}
-
 impl Identity {
     pub fn load_or_generate(paths: &AxonPaths) -> Result<Self> {
         paths.ensure_root_exists()?;
 
         let seed = load_or_generate_seed(&paths.identity_key)?;
-        let public_key = derive_public_key_from_seed(&seed)?;
+        let public_key = derive_mldsa65_public_key_from_seed(&seed)?;
         let pubkey_b64 = STANDARD.encode(public_key);
         sync_public_key_file(&paths.identity_pub, &pubkey_b64)?;
         let agent_id = derive_agent_id(&public_key);
-
-        let mldsa_seed = load_or_generate_seed(&paths.pqc_identity_key)?;
-        let mldsa_public_key = derive_mldsa65_public_key_from_seed(&mldsa_seed)?;
-        let pq_agent_id =
-            AgentId::from_hybrid_pubkey_bytes(&public_key, &mldsa_public_key)?.to_string();
-        let hybrid_blob = HybridPublicKey {
-            ed25519: public_key,
-            mldsa65: mldsa_public_key,
-        }
-        .to_blob();
-        let hybrid_public_key_base64 = STANDARD.encode(&hybrid_blob);
-        sync_public_key_file(&paths.pqc_identity_pub, &hybrid_public_key_base64)?;
 
         Ok(Self {
             seed,
             public_key,
             agent_id,
             public_key_base64: pubkey_b64,
-            mldsa_seed,
-            mldsa_public_key,
-            pq_agent_id,
-            hybrid_public_key_base64,
         })
     }
 
-    pub fn agent_id(&self) -> &str {
+    pub fn agent_id(&self) -> &AgentId {
         &self.agent_id
-    }
-
-    pub fn pq_agent_id(&self) -> &str {
-        &self.pq_agent_id
     }
 
     pub fn public_key_base64(&self) -> &str {
         &self.public_key_base64
     }
 
-    pub fn hybrid_public_key_base64(&self) -> &str {
-        &self.hybrid_public_key_base64
-    }
-
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.public_key
-    }
-
-    pub fn mldsa65_public_key_bytes(&self) -> &[u8; MLDSA65_PUBKEY_LEN] {
-        &self.mldsa_public_key
-    }
-
-    pub fn make_hybrid_quic_certificate(&self) -> Result<HybridQuicCertificate> {
-        let mldsa_sk = ExpandedSigningKey::<MlDsa65>::from_seed(&(*self.mldsa_seed).into());
-        let cert_der = hybrid_cert::build_hybrid_self_signed_cert_der(
-            &self.pq_agent_id,
-            &self.seed,
-            &self.public_key,
-            &mldsa_sk,
-            &self.mldsa_public_key,
-        )?;
-        Ok(HybridQuicCertificate {
-            cert_der,
-            ed25519_seed: self.seed.clone(),
-            ed25519_pubkey: self.public_key,
-            mldsa65_seed: self.mldsa_seed.clone(),
-            mldsa65_pubkey: self.mldsa_public_key,
-        })
+    pub fn public_key_bytes(&self) -> &[u8; MLDSA65_PUBKEY_LEN] {
+        &self.public_key
     }
 
     pub fn make_quic_certificate(&self) -> Result<QuicCertificate> {
-        let pkcs8 = Zeroizing::new(ed25519_pkcs8_v2(&self.seed, &self.public_key));
-
-        // Borrow `pkcs8` directly so no unzeroized heap copy of the private
-        // key DER is allocated for rcgen.
-        let private_key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_slice()),
-        );
-        let key_pair = KeyPair::from_der_and_sign_algo(&private_key_der, &PKCS_ED25519)
-            .context("failed to build rcgen key pair")?;
-
-        let mut params = CertificateParams::new(vec!["localhost".to_string()])
-            .context("failed to create certificate params")?;
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, format!("axon-{}", self.agent_id));
-
-        let cert = params
-            .self_signed(&key_pair)
-            .context("failed to build self-signed certificate")?;
-        let cert_der = cert.der().to_vec();
-
+        let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, self.seed.as_slice())
+            .map_err(|_| anyhow!("failed constructing ML-DSA-65 key pair from seed"))?;
+        let cert_der = pqc_cert::build_mldsa65_self_signed_cert_der(
+            self.agent_id.as_str(),
+            &key_pair,
+            &self.public_key,
+        )?;
+        let pkcs8 = key_pair
+            .to_pkcs8v1()
+            .map_err(|_| anyhow!("failed encoding ML-DSA-65 PKCS#8 private key"))?;
         Ok(QuicCertificate {
             cert_der,
-            key_der: pkcs8,
+            key_der: Zeroizing::new(pkcs8.as_ref().to_vec()),
         })
     }
 }
@@ -314,23 +236,13 @@ fn load_or_generate_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 fn derive_mldsa65_public_key_from_seed(seed: &[u8; 32]) -> Result<[u8; MLDSA65_PUBKEY_LEN]> {
-    let sk = ExpandedSigningKey::<MlDsa65>::from_seed(&(*seed).into());
-    let vk_bytes = sk.verifying_key().encode();
-    let out: [u8; MLDSA65_PUBKEY_LEN] = vk_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("unexpected ML-DSA-65 verifying key length"))?;
-    Ok(out)
-}
-
-fn derive_public_key_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
-    let key_pair = Ed25519KeyPair::from_seed_unchecked(seed)
-        .map_err(|_| anyhow!("failed to derive Ed25519 public key from seed"))?;
-    let bytes: [u8; 32] = key_pair
+    let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+        .map_err(|_| anyhow!("failed to derive ML-DSA-65 public key from seed"))?;
+    let bytes: [u8; MLDSA65_PUBKEY_LEN] = key_pair
         .public_key()
         .as_ref()
         .try_into()
-        .map_err(|_| anyhow!("unexpected Ed25519 public key length"))?;
+        .map_err(|_| anyhow!("unexpected ML-DSA-65 verifying key length"))?;
     Ok(bytes)
 }
 
@@ -422,31 +334,8 @@ fn create_private_key_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// PKCS#8 v2 (RFC 8410) wrapping of Ed25519 seed + public key for `rcgen` /
-/// `rustls`.
-fn ed25519_pkcs8_v2(seed: &[u8; 32], public_key: &[u8; 32]) -> Vec<u8> {
-    let mut der = Vec::with_capacity(85);
-    der.extend_from_slice(&[
-        0x30, 0x53, // SEQUENCE, 83 bytes
-        0x02, 0x01, 0x01, // INTEGER 1
-        0x30, 0x05, // SEQUENCE, 5 bytes
-        0x06, 0x03, 0x2b, 0x65, 0x70, // OID 1.3.101.112 (Ed25519)
-        0x04, 0x22, // OCTET STRING, 34 bytes
-        0x04, 0x20, // OCTET STRING, 32 bytes (the seed)
-    ]);
-    der.extend_from_slice(seed);
-    der.extend_from_slice(&[
-        0xa1, 0x23, // [1] EXPLICIT, 35 bytes
-        0x03, 0x21, 0x00, // BIT STRING, 33 bytes (0 unused bits)
-    ]);
-    der.extend_from_slice(public_key);
-    der
-}
-
-pub fn derive_agent_id(public_key: &[u8; 32]) -> String {
-    AgentId::from_pubkey_bytes(public_key)
-        .expect("Ed25519 public keys are exactly 32 bytes")
-        .to_string()
+pub fn derive_agent_id(public_key: &[u8; MLDSA65_PUBKEY_LEN]) -> AgentId {
+    AgentId::from_mldsa65_pubkey(public_key).expect("ML-DSA-65 public keys are exactly 1952 bytes")
 }
 
 #[cfg(test)]

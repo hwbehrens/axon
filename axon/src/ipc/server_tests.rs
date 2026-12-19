@@ -58,8 +58,8 @@ async fn broadcast_inbound_disconnects_full_client_queue() {
     let server = test_server_with_clients(clients);
 
     let envelope = Envelope::new(
-        crate::message::AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-        crate::message::AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap(),
+        agent_a(),
+        agent_b(),
         MessageKind::Message,
         json!({"data": "x"}),
     );
@@ -131,8 +131,7 @@ async fn broadcast_peer_candidate_reaches_connected_clients() {
 
     server
         .broadcast_peer_candidate(
-            "ed25519.cccccccccccccccccccccccccccccccc",
-            "cHVia2V5",
+            "pq1.ccccccccccccccccccccccccccccccccccccccccccccccccccca",
             vec!["127.0.0.1:7100".to_string()],
             "handshake",
         )
@@ -143,9 +142,11 @@ async fn broadcast_peer_candidate_reaches_connected_clients() {
     let line_b = rx_b.recv().await.expect("client B event");
 
     assert!(line_a.contains("\"event\":\"peer_candidate\""));
-    assert!(line_a.contains("\"public_key\":\"cHVia2V5\""));
     assert!(line_b.contains("\"event\":\"peer_candidate\""));
-    assert!(line_b.contains("\"agent_id\":\"ed25519.cccccccccccccccccccccccccccccccc\""));
+    assert!(
+        line_b
+            .contains("\"agent_id\":\"pq1.ccccccccccccccccccccccccccccccccccccccccccccccccccca\"")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -157,11 +158,13 @@ async fn broadcast_peer_candidate_reaches_connected_clients() {
 // ---------------------------------------------------------------------------
 
 fn agent_a() -> crate::message::AgentId {
-    crate::message::AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
+    crate::message::AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap()
 }
 
 fn agent_b() -> crate::message::AgentId {
-    crate::message::AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap()
+    crate::message::AgentId::parse("pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba")
+        .unwrap()
 }
 
 fn single_client_server() -> (IpcServer, mpsc::Receiver<EncodedLine>) {
@@ -328,7 +331,6 @@ async fn reply_to_a_full_queue_disconnects_without_stalling_the_control_loop() {
         peers_connected: 0,
         messages_sent: 0,
         messages_received: 0,
-        crypto_policy: None,
         req_id: None,
     };
     // The old implementation awaited queue capacity for up to 2 seconds,

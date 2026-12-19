@@ -34,7 +34,6 @@ async fn spawn_daemon_with(
             run_daemon(DaemonOptions {
                 port: Some(port),
                 disable_mdns: true,
-                pqc_only: false,
                 axon_root: Some(root_path),
                 cancel: Some(task_cancel),
                 max_inflight_sends: None,
@@ -64,7 +63,7 @@ async fn daemon_starts_serves_ipc_and_shuts_down_cleanly() {
 
     let reply = ipc_command(&paths.socket, json!({"cmd": "whoami"})).await;
     assert_eq!(reply["ok"], true);
-    assert!(reply["agent_id"].as_str().unwrap().starts_with("ed25519."));
+    assert!(reply["agent_id"].as_str().unwrap().starts_with("pq1."));
 
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), task)
@@ -84,7 +83,6 @@ async fn daemon_rejects_legacy_peer_cache_without_importing_it() {
     let error = run_daemon(DaemonOptions {
         port: Some(free_port()),
         disable_mdns: true,
-        pqc_only: false,
         axon_root: Some(root.path().to_path_buf()),
         cancel: Some(CancellationToken::new()),
         max_inflight_sends: None,
@@ -105,7 +103,6 @@ async fn transport_bind_failure_cleans_up_ipc_and_lock() {
     let error = run_daemon(DaemonOptions {
         port: Some(port),
         disable_mdns: true,
-        pqc_only: false,
         axon_root: Some(root.path().to_path_buf()),
         cancel: Some(CancellationToken::new()),
         max_inflight_sends: None,

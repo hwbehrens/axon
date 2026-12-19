@@ -73,7 +73,6 @@ async fn ipc_status_roundtrip() {
                 peers_connected: 2,
                 messages_sent: 10,
                 messages_received: 5,
-                crypto_policy: None,
                 req_id: None,
             },
         )
@@ -121,7 +120,6 @@ async fn ipc_multiple_commands_sequential() {
                     peers_connected: 0,
                     messages_sent: 0,
                     messages_received: 0,
-                    crypto_policy: None,
                     req_id: None,
                 },
             )
@@ -182,16 +180,21 @@ async fn ipc_invalid_command_echoes_req_id() {
     assert_eq!(decoded["req_id"], json!("abc-123"));
 }
 
+const SAMPLE_PEER: &str = "pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SAMPLE_PEER_B: &str = "pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba";
+
 /// IPC send command with ref field deserializes correctly.
 #[test]
 fn ipc_send_with_ref_deserializes() {
-    let input = r#"{"cmd":"send","to":"ed25519.deadbeef01234567deadbeef01234567","kind":"request","payload":{"reason":"changed plans"},"ref":"550e8400-e29b-41d4-a716-446655440000"}"#;
-    let cmd: IpcCommand = serde_json::from_str(input).unwrap();
+    let input = format!(
+        r#"{{"cmd":"send","to":"{SAMPLE_PEER}","kind":"request","payload":{{"reason":"changed plans"}},"ref":"550e8400-e29b-41d4-a716-446655440000"}}"#
+    );
+    let cmd: IpcCommand = serde_json::from_str(&input).unwrap();
     match cmd {
         IpcCommand::Send {
             to, kind, ref_id, ..
         } => {
-            assert_eq!(to, "ed25519.deadbeef01234567deadbeef01234567");
+            assert_eq!(to, SAMPLE_PEER);
             assert_eq!(kind, axon::ipc::IpcSendKind::Request);
             assert!(ref_id.is_some());
         }
@@ -202,8 +205,10 @@ fn ipc_send_with_ref_deserializes() {
 /// IPC send without ref defaults to None.
 #[test]
 fn ipc_send_without_ref_defaults_to_none() {
-    let input = r#"{"cmd":"send","to":"ed25519.deadbeef01234567deadbeef01234567","kind":"request","payload":{"question":"hello?"}}"#;
-    let cmd: IpcCommand = serde_json::from_str(input).unwrap();
+    let input = format!(
+        r#"{{"cmd":"send","to":"{SAMPLE_PEER}","kind":"request","payload":{{"question":"hello?"}}}}"#
+    );
+    let cmd: IpcCommand = serde_json::from_str(&input).unwrap();
     match cmd {
         IpcCommand::Send {
             ref_id,
@@ -220,8 +225,10 @@ fn ipc_send_without_ref_defaults_to_none() {
 /// IPC send with timeout field deserializes correctly.
 #[test]
 fn ipc_send_with_timeout_deserializes() {
-    let input = r#"{"cmd":"send","to":"ed25519.deadbeef01234567deadbeef01234567","kind":"request","timeout_secs":12,"payload":{"question":"hello?"}}"#;
-    let cmd: IpcCommand = serde_json::from_str(input).unwrap();
+    let input = format!(
+        r#"{{"cmd":"send","to":"{SAMPLE_PEER}","kind":"request","timeout_secs":12,"payload":{{"question":"hello?"}}}}"#
+    );
+    let cmd: IpcCommand = serde_json::from_str(&input).unwrap();
     match cmd {
         IpcCommand::Send { timeout_secs, .. } => {
             assert_eq!(timeout_secs, Some(12));
@@ -230,13 +237,12 @@ fn ipc_send_with_timeout_deserializes() {
     }
 }
 
-/// IPC send kind is restricted to request|message.
+/// IPC send kind is restricted to request|message|describe.
 #[test]
 fn ipc_send_rejects_non_sendable_kinds() {
     for kind in ["response", "error", "totally_unknown_kind"] {
-        let input = format!(
-            r#"{{"cmd":"send","to":"ed25519.deadbeef01234567deadbeef01234567","kind":"{kind}","payload":{{}}}}"#
-        );
+        let input =
+            format!(r#"{{"cmd":"send","to":"{SAMPLE_PEER}","kind":"{kind}","payload":{{}}}}"#);
         let parsed = serde_json::from_str::<IpcCommand>(&input);
         assert!(
             parsed.is_err(),
@@ -248,16 +254,13 @@ fn ipc_send_rejects_non_sendable_kinds() {
 /// IPC add_peer command parses an intentional candidate enrollment.
 #[test]
 fn ipc_add_peer_command_deserializes() {
-    let input = r#"{"cmd":"add_peer","agent_id":"ed25519.deadbeef01234567deadbeef01234567"}"#;
-    let cmd: IpcCommand = serde_json::from_str(input).unwrap();
+    let input = format!(r#"{{"cmd":"add_peer","agent_id":"{SAMPLE_PEER}"}}"#);
+    let cmd: IpcCommand = serde_json::from_str(&input).unwrap();
     match cmd {
         IpcCommand::AddPeer {
             agent_id, token, ..
         } => {
-            assert_eq!(
-                agent_id.unwrap().as_str(),
-                "ed25519.deadbeef01234567deadbeef01234567"
-            );
+            assert_eq!(agent_id.unwrap().as_str(), SAMPLE_PEER);
             assert!(token.is_none());
         }
         _ => panic!("expected AddPeer"),
@@ -275,9 +278,9 @@ async fn ipc_send_invalid_kind_returns_invalid_command() {
 
     for kind in ["response", "error", "totally_unknown_kind"] {
         let mut client = UnixStream::connect(&socket_path).await.unwrap();
-        let cmd = format!(
-            r#"{{"cmd":"send","to":"ed25519.deadbeef01234567deadbeef01234567","kind":"{kind}","payload":{{}}}}"#
-        ) + "\n";
+        let cmd =
+            format!(r#"{{"cmd":"send","to":"{SAMPLE_PEER}","kind":"{kind}","payload":{{}}}}"#)
+                + "\n";
         client.write_all(cmd.as_bytes()).await.unwrap();
         let mut line = String::new();
         let mut reader = BufReader::new(client);
@@ -310,8 +313,8 @@ async fn ipc_client_disconnect_isolation() {
 
     // Client B should still receive broadcasts.
     let envelope = Envelope::new(
-        AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-        AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap(),
+        AgentId::parse(SAMPLE_PEER).unwrap(),
+        AgentId::parse(SAMPLE_PEER_B).unwrap(),
         MessageKind::Message,
         json!({"topic": "meta.status", "data": {}}),
     );
@@ -337,8 +340,8 @@ async fn ipc_broadcast_to_all_clients() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let envelope = Envelope::new(
-        AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-        AgentId::parse("ed25519.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap(),
+        AgentId::parse(SAMPLE_PEER).unwrap(),
+        AgentId::parse(SAMPLE_PEER_B).unwrap(),
         MessageKind::Request,
         json!({}),
     );

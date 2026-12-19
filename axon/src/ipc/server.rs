@@ -59,8 +59,6 @@ struct ClientHandle {
 pub struct IpcServerConfig {
     pub agent_id: String,
     pub public_key: String,
-    pub pq_agent_id: Option<String>,
-    pub crypto_policy: Option<String>,
     pub name: Option<String>,
     pub version: String,
     pub max_client_queue: usize,
@@ -72,8 +70,6 @@ impl Default for IpcServerConfig {
         Self {
             agent_id: String::new(),
             public_key: String::new(),
-            pq_agent_id: None,
-            crypto_policy: None,
             name: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             max_client_queue: 1024,
@@ -282,14 +278,12 @@ impl IpcServer {
     pub async fn broadcast_peer_candidate(
         &self,
         agent_id: &str,
-        public_key: &str,
         locators: Vec<String>,
         source: &'static str,
     ) -> Result<()> {
         let event = DaemonReply::PeerCandidateEvent {
             event: "peer_candidate",
             agent_id: agent_id.to_string(),
-            public_key: public_key.to_string(),
             locators,
             source,
         };
@@ -319,8 +313,6 @@ impl IpcServer {
         WhoamiInfo {
             agent_id: self.config.agent_id.clone(),
             public_key: self.config.public_key.clone(),
-            pq_agent_id: self.config.pq_agent_id.clone(),
-            crypto_policy: self.config.crypto_policy.clone(),
             name: self.config.name.clone(),
             version: self.config.version.clone(),
             uptime_secs: (self.config.uptime_secs)(),

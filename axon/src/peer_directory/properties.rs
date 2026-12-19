@@ -1,22 +1,14 @@
 use std::collections::BTreeSet;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use proptest::prelude::*;
-use ring::digest::{SHA256, digest as sha256};
 
 use super::*;
+use crate::message::MLDSA65_PUBKEY_LEN;
 
-/// Deterministic 32-byte public key material for a seed so that every
-/// reference to the same seed yields the same (Agent ID, public key) pair.
-pub(super) fn key_for_seed(seed: u64) -> [u8; 32] {
-    sha256(&SHA256, &seed.to_be_bytes())
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 produces 32 bytes")
-}
-
-pub(super) fn prop_identity(seed: u64) -> PeerIdentity {
-    PeerIdentity::from_public_key(&STANDARD.encode(key_for_seed(seed))).expect("valid test key")
+pub(super) fn prop_identity(seed: u64) -> AgentId {
+    let mut key_bytes = [0u8; MLDSA65_PUBKEY_LEN];
+    key_bytes[..8].copy_from_slice(&seed.to_be_bytes());
+    AgentId::from_mldsa65_pubkey(&key_bytes).expect("valid test key")
 }
 
 /// Seed reserved for the local daemon; generated remote seeds never reach it.
@@ -35,7 +27,7 @@ proptest! {
             .iter()
             .enumerate()
             .map(|(index, seed)| {
-                let identity = prop_identity(*seed);
+                let agent_id = prop_identity(*seed);
                 let count = locator_counts[index % locator_counts.len()];
                 let locators: BTreeSet<PeerLocator> = (0..count)
                     .map(|i| {
@@ -44,8 +36,7 @@ proptest! {
                     })
                     .collect();
                 StoredPeer {
-                    agent_id: identity.agent_id().clone(),
-                    public_key: identity.public_key().to_string(),
+                    agent_id,
                     locators: locators.into_iter().collect(),
                 }
             })

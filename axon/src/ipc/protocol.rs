@@ -305,7 +305,6 @@ pub struct CommandEvent {
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerSummary {
     pub agent_id: String,
-    pub public_key: String,
     pub trust: &'static str,
     pub locators: Vec<String>,
     pub status: &'static str,
@@ -323,10 +322,6 @@ pub struct PeerSummary {
 pub struct WhoamiInfo {
     pub agent_id: String,
     pub public_key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pq_agent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub crypto_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub version: String,
@@ -353,7 +348,6 @@ pub enum IpcErrorCode {
     CommandTooLarge,
     PeerNotFound,
     PeerNotObserved,
-    PeerConflict,
     SelfSend,
     PeerUnreachable,
     Timeout,
@@ -372,7 +366,6 @@ impl IpcErrorCode {
             Self::CommandTooLarge => "IPC command exceeds 64KB",
             Self::PeerNotFound => "target is not an enrolled peer",
             Self::PeerNotObserved => "candidate is not currently observed",
-            Self::PeerConflict => "Agent ID conflicts with an enrolled public key",
             Self::SelfSend => "cannot enroll or send to the local Agent ID",
             Self::PeerUnreachable => "peer is enrolled but unreachable",
             Self::Timeout => "request timed out waiting for a response",
@@ -414,8 +407,6 @@ pub enum DaemonReply {
         peers_connected: usize,
         messages_sent: u64,
         messages_received: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        crypto_policy: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
@@ -480,7 +471,6 @@ pub enum DaemonReply {
     PeerCandidateEvent {
         event: &'static str,
         agent_id: String,
-        public_key: String,
         locators: Vec<String>,
         source: &'static str,
     },

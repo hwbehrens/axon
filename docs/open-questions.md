@@ -15,7 +15,7 @@ Unresolved protocol or product ambiguities that should not be silently guessed. 
 ### Q-013: Spec `<5MB RSS` target vs measured release daemon memory footprint
 
 - Date opened: 2026-12-18
-- Context: `spec/SPEC.md` §12 success criterion 5 states "Daemon uses <5MB RSS memory." Reproducible local release measurements via `axon/scripts/measure_baseline.sh` (`make baseline`, macOS arm64, `rustc 1.100.1`, 0 peers, idle after 2s) measured 4.77 MiB (`--disable-mdns`) before hybrid PQC (`DEC-036`) and **5.36 MiB RSS (`--disable-mdns`) / 6.31 MiB RSS (mDNS enabled)** with full pure-Rust hybrid PQC (`X25519MLKEM768` + `Ed25519/ML-DSA-65`, `DEC-037`; ~0.0% idle CPU; 4.61 MiB release binary).
+- Context: `spec/SPEC.md` §12 success criterion 5 states "Daemon uses <5MB RSS memory." Reproducible local release measurements via `axon/scripts/measure_baseline.sh` (`make baseline`, macOS arm64, `rustc 1.100.1`, 0 peers, idle after 2s) measured 4.77 MiB (`--disable-mdns`) before PQC (`DEC-036`), 5.36 MiB / 6.31 MiB with pure-Rust hybrid PQC (`DEC-037`), and **5.39 MiB RSS (`--disable-mdns`) / 6.23 MiB RSS (mDNS enabled)** with pure post-quantum `ML-KEM-768` + `ML-DSA-65` on `aws-lc-rs` (`DEC-038`; ~0.0% idle CPU; 4.88 MiB release binary).
 - Resolution path: Either clarify `spec/SPEC.md` §12 to specify measurement conditions (`--disable-mdns` vs mDNS-enabled, OS, peer count matching `make baseline`), or fund an mDNS-backend replacement if sub-5 MB RSS is required with mDNS active as well. Until resolved, `README.md` reports the reproducible measured baseline without altering `spec/SPEC.md` §12.
 - Owner: product, daemon, transport
 - Status: open

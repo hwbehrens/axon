@@ -1,7 +1,6 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::tempdir;
 
-use super::tests::identity;
+use super::tests::{identity, identity_u16};
 use super::*;
 use crate::peer_directory::PeerLocator;
 
@@ -14,10 +13,9 @@ fn store_document(peers: serde_json::Value) -> Vec<u8> {
 fn store_decode_rejects_oversized_enrolled_set() {
     let peers: Vec<serde_json::Value> = (0..=MAX_ENROLLED_PEERS)
         .map(|index| {
-            let peer = identity(index as u8);
+            let peer = identity_u16(index as u16);
             serde_json::json!({
-                "agent_id": peer.agent_id().as_str(),
-                "pubkey": peer.public_key(),
+                "agent_id": peer.as_str(),
                 "locators": []
             })
         })
@@ -36,8 +34,7 @@ fn store_decode_rejects_oversized_locator_set() {
         .map(|index| format!("svc-{index}.internal:{}", 7100 + index))
         .collect();
     let document = store_document(serde_json::json!([{
-        "agent_id": remote.agent_id().as_str(),
-        "pubkey": remote.public_key(),
+        "agent_id": remote.as_str(),
         "locators": locators
     }]));
 
@@ -53,8 +50,7 @@ fn store_decode_rejects_wrong_version() {
     let document = serde_json::to_vec(&serde_json::json!({
         "version": 999,
         "peers": [{
-            "agent_id": remote.agent_id().as_str(),
-            "pubkey": remote.public_key(),
+            "agent_id": remote.as_str(),
             "locators": []
         }]
     }))
@@ -73,28 +69,19 @@ fn store_decode_never_panics_on_arbitrary_bytes() {
         b"{\"version\":1}",
         b"{\"version\":1,\"peers\":{}}",
         b"{\"version\":1,\"peers\":[{}]}",
-        b"{\"version\":1,\"peers\":[{\"agent_id\":\"ed25519.\",\"public_key\":\"AAA\",\"locators\":[\":\"]}]}",
+        b"{\"version\":1,\"peers\":[{\"agent_id\":\"pq1.\",\"locators\":[\":\"]}]}",
     ] {
         assert!(PeerStore::decode(input).is_err());
     }
-}
-
-fn store_key(seed: u16) -> (AgentId, String) {
-    let mut key_bytes = [0u8; 32];
-    key_bytes[..2].copy_from_slice(&seed.to_be_bytes());
-    let key = STANDARD.encode(key_bytes);
-    let agent_id = AgentId::from_pubkey_base64(&key).expect("valid test key");
-    (agent_id, key)
 }
 
 #[test]
 fn store_decode_accepts_exactly_max_enrolled_peers() {
     let peers: Vec<serde_json::Value> = (0..MAX_ENROLLED_PEERS)
         .map(|index| {
-            let (agent_id, key) = store_key(index as u16);
+            let agent_id = identity_u16(index as u16);
             serde_json::json!({
                 "agent_id": agent_id.as_str(),
-                "pubkey": key,
                 "locators": []
             })
         })
@@ -107,13 +94,12 @@ fn store_decode_accepts_exactly_max_enrolled_peers() {
 
 #[test]
 fn store_decode_accepts_exactly_max_locators_per_peer() {
-    let (agent_id, key) = store_key(0);
+    let agent_id = identity_u16(0);
     let locators: Vec<String> = (0..MAX_LOCATORS_PER_PEER)
         .map(|index| format!("svc-{index}.internal:{}", 7100 + index))
         .collect();
     let document = store_document(serde_json::json!([{
         "agent_id": agent_id.as_str(),
-        "pubkey": key,
         "locators": locators
     }]));
 
@@ -158,8 +144,7 @@ fn seed_valid_store(path: &std::path::Path) {
     let document = serde_json::json!({
         "version": 1,
         "peers": [{
-            "agent_id": remote.agent_id().as_str(),
-            "pubkey": remote.public_key(),
+            "agent_id": remote.as_str(),
             "locators": []
         }]
     });
@@ -273,8 +258,7 @@ async fn save_refuses_serialized_store_over_the_load_cap() {
 
     let result = store
         .save(vec![StoredPeer {
-            agent_id: remote.agent_id().clone(),
-            public_key: remote.public_key().to_string(),
+            agent_id: remote,
             locators,
         }])
         .await;
@@ -312,17 +296,13 @@ fn post_rename_sync_failure_is_non_durable_not_an_error() {
 fn store_decode_accepts_literal_spec_fixture() {
     // Hand-transcribed from spec/SPEC.md "Peer Store Format": the document
     // shape and field names come from the spec text, not from the struct.
-    // A rename or typo (e.g. "public_key" replacing "pubkey") must fail
-    // here rather than silently loading through serde's derive.
-    let pubkey = STANDARD.encode([7u8; 32]);
-    let agent_id = AgentId::from_pubkey_base64(&pubkey).expect("valid fixture key");
+    let agent_id = identity(7);
     let document = format!(
         r#"{{
   "version": 1,
   "peers": [
     {{
       "agent_id": "{agent_id}",
-      "pubkey": "{pubkey}",
       "locators": ["peer-host-or-ip:7100"]
     }}
   ]
@@ -332,21 +312,11 @@ fn store_decode_accepts_literal_spec_fixture() {
     let decoded = PeerStore::decode(document.as_bytes()).expect("literal spec fixture must decode");
     assert_eq!(decoded.len(), 1);
     assert_eq!(decoded[0].agent_id, agent_id);
-    assert_eq!(decoded[0].public_key, pubkey);
     assert_eq!(
         decoded[0].locators,
         vec![PeerLocator::parse("peer-host-or-ip:7100").expect("spec locator parses")]
     );
 
-    // Canonical output too: a committed store must emit the spec's field
-    // name so every reader (including future versions) agrees with the spec.
     let encoded = serde_json::to_string(&decoded[0]).expect("encode stored peer");
-    assert!(
-        encoded.contains("\"pubkey\""),
-        "stored peer must serialize as the spec's `pubkey`: {encoded}"
-    );
-    assert!(
-        !encoded.contains("\"public_key\""),
-        "the legacy read alias must never be emitted: {encoded}"
-    );
+    assert!(!encoded.contains("\"pubkey\"") && !encoded.contains("\"public_key\""));
 }

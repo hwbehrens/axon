@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use tokio::sync::Notify;
 
-use super::{MAX_ENROLLED_PEERS, MAX_LOCATORS_PER_PEER, PeerIdentity, PeerLocator};
+use super::{MAX_ENROLLED_PEERS, MAX_LOCATORS_PER_PEER, PeerLocator};
 use crate::message::AgentId;
 
 /// Test-only per-store determinism gate that pauses [`PeerStore::save`]
@@ -78,17 +78,6 @@ pub struct PeerStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPeer {
     pub agent_id: AgentId,
-    /// Canonical field name per spec/SPEC.md "Peer Store Format". The alias
-    /// accepts the pre-release `public_key` spelling on read only. Omitted for
-    /// fingerprint-pinned `pq1.*` peers whose 256-bit `agent_id` commits to
-    /// the full hybrid public key.
-    #[serde(
-        default,
-        rename = "pubkey",
-        alias = "public_key",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub public_key: String,
     pub locators: Vec<PeerLocator>,
 }
 
@@ -122,13 +111,6 @@ impl PeerStore {
 
     pub async fn validate(&self) -> Result<usize> {
         self.load().await.map(|peers| peers.len())
-    }
-
-    /// Validate `peers.json` and return `(total_peers, legacy_ed25519_peers)`.
-    pub async fn validate_with_scheme_counts(&self) -> Result<(usize, usize)> {
-        let peers = self.load().await?;
-        let legacy = peers.iter().filter(|peer| !peer.agent_id.is_pqc()).count();
-        Ok((peers.len(), legacy))
     }
 
     pub(crate) async fn load(&self) -> Result<Vec<StoredPeer>> {
@@ -354,7 +336,6 @@ fn validate_peers(peers: &[StoredPeer]) -> Result<()> {
     validate_bounds(peers)?;
     let mut identities = std::collections::BTreeSet::new();
     for peer in peers {
-        PeerIdentity::from_parts(peer.agent_id.clone(), &peer.public_key)?;
         if !identities.insert(peer.agent_id.clone()) {
             bail!("peer store contains duplicate Agent ID {}", peer.agent_id);
         }

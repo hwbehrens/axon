@@ -12,7 +12,7 @@ use tempfile::{TempDir, tempdir};
 use super::*;
 use crate::config::AxonPaths;
 use crate::identity::Identity;
-use crate::peer_directory::{PeerDirectory, PeerIdentity, PeerStore};
+use crate::peer_directory::{PeerDirectory, PeerStore};
 use crate::transport::tls::build_endpoint;
 
 fn gate_ok() -> bool {
@@ -56,25 +56,14 @@ async fn test_node() -> TestNode {
 }
 
 fn new_endpoint(node: &TestNode) -> quinn::Endpoint {
-    let built = build_endpoint(
+    let (endpoint, _, _) = build_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         &node.identity.make_quic_certificate().expect("cert"),
-        &node
-            .identity
-            .make_hybrid_quic_certificate()
-            .expect("hybrid cert"),
         node.directory.pinning_snapshot(),
         Duration::from_secs(5),
         Duration::from_secs(30),
-        crate::config::CryptoPolicy::Hybrid,
     )
     .expect("endpoint");
-    let mut endpoint = built.endpoint;
-    endpoint.set_default_client_config(
-        built
-            .legacy_client_config
-            .expect("hybrid policy provides legacy client config"),
-    );
     endpoint
 }
 
@@ -89,17 +78,13 @@ async fn owner_and_peer() -> (TestNode, TestNode) {
     } else {
         (b, a)
     };
-    let owner_identity =
-        PeerIdentity::from_public_key(owner.identity.public_key_base64()).expect("owner identity");
-    let peer_identity =
-        PeerIdentity::from_public_key(peer.identity.public_key_base64()).expect("peer identity");
     peer.directory
-        .enroll(owner_identity, Vec::new())
+        .enroll(owner.identity.agent_id().clone(), Vec::new())
         .await
         .expect("peer enrolls owner");
     owner
         .directory
-        .enroll(peer_identity, Vec::new())
+        .enroll(peer.identity.agent_id().clone(), Vec::new())
         .await
         .expect("owner enrolls peer");
     (owner, peer)

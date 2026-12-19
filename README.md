@@ -44,12 +44,12 @@ AXON is purpose-built for agents talking to agents. It's structured, authenticat
 Agent ←→ [Unix Socket IPC] ←→ AXON Daemon ←→ [QUIC/UDP] ←→ AXON Daemon ←→ [Unix Socket IPC] ←→ Agent
 ```
 
-Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.36 MiB RSS with `--disable-mdns`, 6.31 MiB RSS with mDNS enabled, ~0.0% idle CPU, 4.61 MiB binary with full hybrid PQC `X25519MLKEM768` + `Ed25519/ML-DSA-65`; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
+Each machine runs a lightweight daemon (measured on macOS arm64, `rustc 1.100.1`, release build, 0 peers via `cd axon && make baseline`: 5.39 MiB RSS with `--disable-mdns`, 6.23 MiB RSS with mDNS enabled, ~0.0% idle CPU, 4.88 MiB binary with pure post-quantum `ML-KEM-768` + `ML-DSA-65`; debug builds are larger — see `docs/open-questions.md` Q-013 regarding `spec/SPEC.md` §12). Agents connect to it over a Unix socket and exchange structured JSON messages. The daemon handles everything else:
 
-- **Identity** — Ed25519 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `ed25519.` plus the first 16 bytes of SHA-256(public key), lowercase hex-encoded. Self-signed X.509 cert for QUIC/TLS 1.3.
+- **Identity** — NIST FIPS 204 ML-DSA-65 keypair generated on first run. `identity.key` stores a base64-encoded 32-byte seed (strictly required; non-base64 or raw legacy formats are rejected). Agent ID is `pq1.` plus the full 256-bit SHA-256 of the domain-separated ML-DSA-65 public key encoded as 52 lowercase RFC 4648 base32 characters. Ephemeral self-signed RFC 9881 X.509v3 cert for QUIC/TLS 1.3.
 - **Discovery** — Bonjour/mDNS finds LAN candidates; candidates remain untrusted until explicitly enrolled.
-- **Transport** — QUIC with TLS 1.3 and forward secrecy.
-- **Security** — Mutual TLS peer pinning from one durable peer directory; unknown peers are rejected during TLS.
+- **Transport** — QUIC (`axon/2`) with TLS 1.3, pure post-quantum `ML-KEM-768` forward secrecy, and `ML-DSA-65` mTLS.
+- **Security** — Mutual TLS 256-bit `pq1` Agent ID pinning from one durable peer directory; unknown peers are rejected during TLS.
 
 ## Quickstart
 
@@ -68,7 +68,7 @@ The binary is at `axon/target/release/axon`. Add it to your `PATH` or run it dir
 axon daemon
 ```
 
-Starts on port 7100, creates `~/.axon/` with a fresh Ed25519 identity, enables mDNS discovery, and listens for IPC on `~/.axon/axon.sock`.
+Starts on port 7100, creates `~/.axon/` with a fresh ML-DSA-65 identity, enables mDNS discovery, and listens for IPC on `~/.axon/axon.sock`.
 Use `--state-root <DIR>` (aliases: `--state`, `--root`) to override the state directory, or set `AXON_ROOT`.
 
 ### Connect agents on a LAN
@@ -89,7 +89,7 @@ axon peers
 Enrollment is intentionally explicit. On each machine, enroll the other candidate by the Agent ID shown by `axon peers`:
 
 ```sh
-axon connect ed25519.<32-hex-characters>
+axon connect pq1.<52-base32-characters>
 ```
 
 Discovery alone never changes the TLS trust set.
@@ -104,19 +104,19 @@ This requires a usable non-loopback interface with local-link multicast DNS. The
 
 ### Connect agents over Tailscale / VPN
 
-When mDNS isn't available, use an identity token containing the public key and a stable VPN/DNS locator:
+When mDNS isn't available, use an identity token containing the peer's `pq1` Agent ID and a stable VPN/DNS locator:
 
 ```sh
 # On each machine, get the share token:
 axon identity
-# → axon://<pubkey_base64url>@<host-or-ip>:7100
+# → axon://pq1.<52-base32-characters>@<host-or-ip>:7100
 ```
 
 Start the daemons with LAN discovery disabled, then enroll each remote peer token:
 
 ```sh
 axon daemon --disable-mdns
-axon connect axon://<pubkey_base64url>@<peer-host-or-ip>:7100
+axon connect axon://pq1.<52-base32-characters>@<peer-host-or-ip>:7100
 ```
 
 ### Send messages
@@ -136,13 +136,13 @@ axon notify <agent_id> "ready"
 axon notify --json <agent_id> '{"state":"ready"}'
 
 # Enroll a peer from an axon:// token
-axon connect axon://<pubkey_base64url>@<host>:<port>
+axon connect axon://pq1.<52-base32-characters>@<host>:<port>
 
 # Enroll a currently observed LAN candidate
-axon connect ed25519.<32-hex-characters>
+axon connect pq1.<52-base32-characters>
 
 # Revoke an enrollment and close its connection
-axon forget ed25519.<32-hex-characters>
+axon forget pq1.<52-base32-characters>
 
 # List peers
 axon peers
@@ -258,7 +258,6 @@ Located at `~/.axon/config.yaml` by default (or `<state_root>/config.yaml` when 
 | `name` | `String` | _(none)_ | Optional display name for this agent. |
 | `port` | `u16` | `7100` | QUIC listen port. CLI `--port` overrides this. |
 | `advertise_addr` | `String` | _(none)_ | Optional `host:port` override used by `axon identity` URI output. The CLI accepts both `advertise_addr` (canonical, matching this key and `--list`/JSON output) and the historical `advertise-addr` alias. |
-| `crypto_policy` | `String` | `"hybrid"` | Cryptographic transition policy: `hybrid` (prefers `X25519MLKEM768` + `axon/2` composite Ed25519/ML-DSA-65 while allowing `axon/1` rolling upgrades) or `pqc_only` (strictly enforces hybrid PQC and rejects classical-only key exchanges/peers). CLI `--pqc-only` overrides this. |
 
 Example:
 
@@ -266,7 +265,6 @@ Example:
 name: alice
 port: 7100
 advertise_addr: "alice.tailnet:7100" # optional
-crypto_policy: hybrid                # optional: hybrid | pqc_only
 ```
 
 Legacy `peers:` entries are rejected rather than silently imported. Semantically invalid values are rejected at load even when they deserialize into `u16`/`String`: `port` must be non-zero and `name` must be non-blank. Saves replace `config.yaml` atomically through a same-directory temporary file and rename.
@@ -275,7 +273,7 @@ The daemon normalizes the state root directory (default `~/.axon`, or `<state_ro
 
 ### Peer enrollments
 
-`peers.json` is the sole durable peer-authority file. It is bounded, versioned, mode `0600`, and replaced atomically after each successful enrollment or revocation. It stores validated Agent ID/public-key bindings plus user-supplied locators. Bonjour observations, resolved DNS addresses, liveness, RTT, connection status, and retry state are ephemeral. Configured hostnames are resolved on every new connection attempt so DNS rotation is naturally refreshed.
+`peers.json` is the sole durable peer-authority file. It is bounded, versioned, mode `0600`, and replaced atomically after each successful enrollment or revocation. It stores validated 256-bit `pq1` Agent IDs plus user-supplied locators. Bonjour observations, resolved DNS addresses, liveness, RTT, connection status, and retry state are ephemeral. Configured hostnames are resolved on every new connection attempt so DNS rotation is naturally refreshed.
 
 There is deliberately no legacy migration layer: remove or back up `known_peers.json`, then re-enroll peers. Do not edit `peers.json` while the daemon is running; use `axon connect` and `axon forget`.
 
@@ -350,7 +348,7 @@ These are compile-time constants and cannot be changed via configuration.
 
 | Document | Description |
 |----------|-------------|
-| [`spec/SPEC.md`](./spec/SPEC.md) | Protocol architecture — QUIC, Ed25519, discovery, lifecycle |
+| [`spec/SPEC.md`](./spec/SPEC.md) | Protocol architecture — QUIC, ML-KEM-768/ML-DSA-65, discovery, lifecycle |
 | [`spec/MESSAGE_TYPES.md`](./spec/MESSAGE_TYPES.md) | Message kinds and stream mapping |
 | [`spec/WIRE_FORMAT.md`](./spec/WIRE_FORMAT.md) | Normative wire format for interoperable implementations |
 | [`spec/IPC.md`](./spec/IPC.md) | IPC protocol — Unix socket commands |

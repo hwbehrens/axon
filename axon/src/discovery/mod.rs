@@ -34,7 +34,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::config::CryptoPolicy;
 use crate::discovery::record::ResolvedRecord;
 use crate::message::AgentId;
 use crate::peer_directory::{
@@ -158,7 +157,7 @@ impl ServiceTracker {
         let mut kept_ids = BTreeSet::new();
         let mut dropped = 0usize;
         for observation in observations {
-            let agent_id = observation.identity.agent_id().clone();
+            let agent_id = observation.agent_id.clone();
             let used = self
                 .observations_by_agent
                 .get(&agent_id)
@@ -250,7 +249,7 @@ impl ServiceTracker {
     /// Remove observations from the per-Agent-ID index, dropping empty sets.
     fn unindex(&mut self, observations: &BTreeMap<ObservationId, PeerObservation>) {
         for observation in observations.values() {
-            let agent_id = observation.identity.agent_id();
+            let agent_id = &observation.agent_id;
             if let Some(ids) = self.observations_by_agent.get_mut(agent_id) {
                 ids.remove(&observation.id);
                 if ids.is_empty() {
@@ -271,9 +270,6 @@ pub enum DiscoveryEvent {
 #[derive(Debug, Clone)]
 pub struct MdnsAdvertisement {
     pub agent_id: AgentId,
-    pub pubkey: String,
-    pub pq_agent_id: Option<AgentId>,
-    pub crypto_policy: CryptoPolicy,
     pub port: u16,
 }
 
@@ -307,7 +303,7 @@ pub async fn run_mdns_discovery(
                     warn!("mDNS browse channel closed");
                     break;
                 };
-                let events = translate_mdns_event(&advertisement, &mut tracker, event);
+                let events = translate_mdns_event(&advertisement.agent_id, &mut tracker, event);
                 if !forward_events(&tx, events).await {
                     break;
                 }
@@ -320,28 +316,9 @@ pub async fn run_mdns_discovery(
 }
 
 fn register_advertisement(mdns: &ServiceDaemon, ad: &MdnsAdvertisement) -> Result<String> {
-    let instance_id = match (ad.crypto_policy, ad.pq_agent_id.as_ref()) {
-        (CryptoPolicy::PqcOnly, Some(pq)) => pq.as_str(),
-        _ => ad.agent_id.as_str(),
-    };
-    let instance_name = format!("axon-{instance_id}");
+    let instance_name = format!("axon-{}", ad.agent_id);
     let hostname = format!("{instance_name}.local.");
-    let mut properties: Vec<(&str, &str)> = Vec::with_capacity(3);
-    match (ad.crypto_policy, ad.pq_agent_id.as_ref()) {
-        (CryptoPolicy::PqcOnly, Some(pq)) => {
-            properties.push(("pq_agent_id", pq.as_str()));
-            properties.push(("agent_id", pq.as_str()));
-        }
-        (CryptoPolicy::Hybrid, Some(pq)) => {
-            properties.push(("pq_agent_id", pq.as_str()));
-            properties.push(("agent_id", ad.agent_id.as_str()));
-            properties.push(("pubkey", ad.pubkey.as_str()));
-        }
-        _ => {
-            properties.push(("agent_id", ad.agent_id.as_str()));
-            properties.push(("pubkey", ad.pubkey.as_str()));
-        }
-    }
+    let properties = [("agent_id", ad.agent_id.as_str())];
     let service = ServiceInfo::new(
         SERVICE_TYPE,
         &instance_name,
@@ -359,19 +336,14 @@ fn register_advertisement(mdns: &ServiceDaemon, ad: &MdnsAdvertisement) -> Resul
 }
 
 fn translate_mdns_event(
-    ad: &MdnsAdvertisement,
+    local_agent_id: &AgentId,
     tracker: &mut ServiceTracker,
     event: ServiceEvent,
 ) -> Vec<DiscoveryEvent> {
     match event {
         ServiceEvent::ServiceResolved(info) => {
             let fullname = info.get_fullname().to_string();
-            match parse_resolved_service_with_policy(
-                &ad.agent_id,
-                ad.pq_agent_id.as_ref(),
-                ad.crypto_policy,
-                info.as_ref(),
-            ) {
+            match parse_resolved_service(local_agent_id, info.as_ref()) {
                 Ok(observations) => tracker.observe_resolution(fullname, observations),
                 Err(err) => {
                     debug!(error = %err, "rejected invalid mDNS observation");
@@ -431,55 +403,20 @@ async fn await_mdns_ack<T, E: std::fmt::Display>(
     }
 }
 
-#[cfg(test)]
 fn parse_resolved_service(
     local_agent_id: &AgentId,
-    info: &impl ResolvedRecord,
-) -> Result<Vec<PeerObservation>> {
-    parse_resolved_service_with_policy(local_agent_id, None, CryptoPolicy::Hybrid, info)
-}
-
-fn parse_resolved_service_with_policy(
-    local_agent_id: &AgentId,
-    local_pq_agent_id: Option<&AgentId>,
-    crypto_policy: CryptoPolicy,
     info: &impl ResolvedRecord,
 ) -> Result<Vec<PeerObservation>> {
     if info.port() == 0 {
         return Ok(Vec::new());
     }
-    let (agent_id, public_key): (AgentId, &str) = if let Some(pq_raw) = info.property("pq_agent_id")
-    {
-        let pq_id = AgentId::parse(pq_raw).context("invalid advertised pq_agent_id")?;
-        if !pq_id.is_pqc() {
-            anyhow::bail!("pq_agent_id must use pq1 scheme, got {pq_id}");
-        }
-        if local_pq_agent_id.is_some_and(|local_pq| local_pq == &pq_id) || &pq_id == local_agent_id
-        {
-            return Ok(Vec::new());
-        }
-        (pq_id, "")
-    } else if let Some(agent_id_raw) = info.property("agent_id") {
-        let agent_id = AgentId::parse(agent_id_raw).context("invalid advertised Agent ID")?;
-        if &agent_id == local_agent_id
-            || local_pq_agent_id.is_some_and(|local_pq| local_pq == &agent_id)
-        {
-            return Ok(Vec::new());
-        }
-        if agent_id.is_pqc() {
-            (agent_id, "")
-        } else {
-            if crypto_policy == CryptoPolicy::PqcOnly {
-                return Ok(Vec::new());
-            }
-            let Some(public_key) = info.property("pubkey") else {
-                return Ok(Vec::new());
-            };
-            (agent_id, public_key)
-        }
-    } else {
+    let Some(agent_id_raw) = info.property("agent_id") else {
         return Ok(Vec::new());
     };
+    let agent_id = AgentId::parse(agent_id_raw).context("invalid advertised Agent ID")?;
+    if &agent_id == local_agent_id {
+        return Ok(Vec::new());
+    }
     let display_name = service_display_name(info.fullname());
     let mut addresses: Vec<IpAddr> = info
         .addresses()
@@ -502,7 +439,6 @@ fn parse_resolved_service_with_policy(
             PeerObservation::new(
                 id,
                 agent_id.clone(),
-                public_key,
                 Some(endpoint),
                 display_name.clone(),
                 ObservationSource::Mdns,

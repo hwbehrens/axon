@@ -7,8 +7,8 @@ use crate::*;
 /// Envelope survives encode → decode roundtrip for all message kinds.
 #[test]
 fn envelope_roundtrip_all_kinds() {
-    let a = AgentId::parse("ed25519.a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4").unwrap();
-    let b = AgentId::parse("ed25519.f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3").unwrap();
+    let a = AgentId::parse("pq1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let b = AgentId::parse("pq1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba").unwrap();
 
     let payloads = vec![
         (MessageKind::Request, json!({"question": "test?"})),

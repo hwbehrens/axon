@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use axon::message::{AgentId, Envelope, MessageKind, decode, encode};
 
-fn agent_id(hex: char) -> AgentId {
-    AgentId::parse(&format!("ed25519.{}", hex.to_string().repeat(32))).unwrap()
+fn agent_id(ch: char) -> AgentId {
+    AgentId::from_mldsa65_pubkey(&[ch as u8; axon::message::MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 fn make_small_envelope() -> Envelope {

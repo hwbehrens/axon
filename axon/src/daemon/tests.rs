@@ -23,7 +23,7 @@ use super::handler_lifecycle::{
 use super::{MAX_INFLIGHT_WHO_CAN, subscribe_inbound_counted};
 
 fn local_id() -> AgentId {
-    AgentId::parse("ed25519.cccccccccccccccccccccccccccccccc").unwrap()
+    AgentId::from_mldsa65_pubkey(&[0xcc; crate::message::MLDSA65_PUBKEY_LEN]).unwrap()
 }
 
 /// B1: a `serve` queued before its client disconnected must not leak the
@@ -107,7 +107,7 @@ async fn oversized_request_event_keeps_the_live_handler_lease() {
     // `wire_encode` strips `from`/`to`, so a request can be legal on the
     // QUIC wire up to exactly MAX_MESSAGE_SIZE and still overflow the IPC
     // request event, which re-adds both fields plus the event wrapper.
-    let remote = AgentId::parse("ed25519.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let remote = AgentId::from_mldsa65_pubkey(&[0xaa; crate::message::MLDSA65_PUBKEY_LEN]).unwrap();
     let base = Envelope::new(
         remote.clone(),
         local_id(),
@@ -311,7 +311,7 @@ fn candidate_queue_keeps_only_the_latest_state_per_agent() {
     ));
     let locators: Vec<_> = std::mem::take(&mut broadcast.pending)
         .into_values()
-        .map(|candidate| candidate.2)
+        .map(|candidate| candidate.1)
         .collect();
     assert_eq!(locators, vec![vec!["127.0.0.1:9999".to_string()]]);
 }
@@ -375,13 +375,10 @@ fn queued_candidate(index: u16) -> PendingCandidate {
 }
 
 fn queued_candidate_at(index: u16, locator: &str) -> PendingCandidate {
-    let agent_id = AgentId::parse(&format!("ed25519.{index:032x}")).unwrap();
-    (
-        agent_id,
-        "cHVia2V5".to_string(),
-        vec![locator.to_string()],
-        "mdns",
-    )
+    let mut key = [0u8; crate::message::MLDSA65_PUBKEY_LEN];
+    key[..2].copy_from_slice(&index.to_be_bytes());
+    let agent_id = AgentId::from_mldsa65_pubkey(&key).unwrap();
+    (agent_id, vec![locator.to_string()], "mdns")
 }
 
 fn take_pending(broadcast: &mut CandidateBroadcast) -> Vec<String> {

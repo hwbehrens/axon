@@ -358,7 +358,8 @@ async fn failed_revoke_leaves_transport_state_untouched() {
 
     // Revoking an unenrolled peer fails and must not tear down unrelated
     // state: transport authority follows trust, never leads it.
-    let stranger = AgentId::parse("ed25519.cccccccccccccccccccccccccccccccc").unwrap();
+    let stranger =
+        AgentId::parse("pq1.ccccccccccccccccccccccccccccccccccccccccccccccccccca").unwrap();
     let err = pair.transport_a.revoke_peer(&stranger).await.unwrap_err();
     assert!(matches!(err, DirectoryError::NotEnrolled(_)));
     assert!(pair.transport_a.has_connection(&agent_b).await);

@@ -75,7 +75,7 @@ fn directory_failures_map_to_instructive_ipc_codes() {
     use crate::message::AgentId;
     use crate::peer_directory::DirectoryError;
 
-    let agent = AgentId::parse("ed25519.cccccccccccccccccccccccccccccccc").unwrap();
+    let agent = AgentId::parse("pq1.ccccccccccccccccccccccccccccccccccccccccccccccccccca").unwrap();
 
     assert_eq!(
         directory_failure(DirectoryError::NotEnrolled(agent.clone())).code,

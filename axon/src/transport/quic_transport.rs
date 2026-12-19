@@ -21,10 +21,9 @@ use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use tokio::sync::Notify;
 
-use crate::config::CryptoPolicy;
 use crate::identity::Identity;
 use crate::message::{AgentId, Envelope};
-use crate::peer_directory::{DirectoryError, PeerDirectory, PeerIdentity};
+use crate::peer_directory::{DirectoryError, PeerDirectory};
 use crate::transport::{DialPeer, PairRequest};
 
 use super::DIAL_TIMEOUT;
@@ -38,7 +37,7 @@ use super::dialer::{
 };
 use super::epochs::{EnrollmentEpochs, EpochSnapshot};
 use super::reconnect::ReconnectBook;
-use super::tls::{BuiltEndpoint, build_endpoint};
+use super::tls::build_endpoint;
 
 pub type ResponseHandlerFn = Arc<
     dyn Fn(Arc<Envelope>) -> Pin<Box<dyn Future<Output = Option<Envelope>> + Send>> + Send + Sync,
@@ -52,7 +51,6 @@ pub struct TransportConfig {
     pub idle_timeout: Duration,
     pub response_handler: Option<ResponseHandlerFn>,
     pub inbound_read_timeout: Duration,
-    pub crypto_policy: CryptoPolicy,
 }
 
 impl Default for TransportConfig {
@@ -64,7 +62,6 @@ impl Default for TransportConfig {
             idle_timeout: Duration::from_secs(60),
             response_handler: None,
             inbound_read_timeout: Duration::from_secs(10),
-            crypto_policy: CryptoPolicy::Hybrid,
         }
     }
 }
@@ -125,10 +122,7 @@ struct AcceptedSlot {
 #[derive(Clone)]
 pub struct ConnectionManager {
     endpoint: quinn::Endpoint,
-    hybrid_client_config: quinn::ClientConfig,
-    legacy_client_config: Option<quinn::ClientConfig>,
     local_agent_id: AgentId,
-    local_pq_agent_id: AgentId,
     max_connections: usize,
     registry: ConnectionRegistry,
     connecting_locks: Arc<Mutex<HashMap<AgentId, Arc<Mutex<()>>>>>,
@@ -141,7 +135,6 @@ pub struct ConnectionManager {
     cancel: CancellationToken,
     response_handler: Option<ResponseHandlerFn>,
     inbound_read_timeout: Duration,
-    crypto_policy: CryptoPolicy,
     tasks: TaskTracker,
     reconnect: ReconnectBook,
     directory: PeerDirectory,
@@ -174,33 +167,20 @@ impl ConnectionManager {
         directory: PeerDirectory,
         config: TransportConfig,
     ) -> Result<Self> {
-        let local_agent_id = AgentId::parse(identity.agent_id())?;
-        let local_pq_agent_id = AgentId::parse(identity.pq_agent_id())?;
+        let local_agent_id = identity.agent_id().clone();
         let cert = identity.make_quic_certificate()?;
-        let hybrid_cert = identity.make_hybrid_quic_certificate()?;
-        let BuiltEndpoint {
-            endpoint,
-            hybrid_client_config,
-            legacy_client_config,
-            inbound_tx,
-            pair_request_tx,
-        } = build_endpoint(
+        let (endpoint, inbound_tx, pair_request_tx) = build_endpoint(
             bind_addr,
             &cert,
-            &hybrid_cert,
             directory.pinning_snapshot(),
             config.keepalive,
             config.idle_timeout,
-            config.crypto_policy,
         )?;
         let manager = Self {
             endpoint,
-            hybrid_client_config,
-            legacy_client_config,
             local_agent_id: local_agent_id.clone(),
-            local_pq_agent_id: local_pq_agent_id.clone(),
             max_connections: config.max_connections,
-            registry: ConnectionRegistry::new(local_agent_id).with_local_pq_id(local_pq_agent_id),
+            registry: ConnectionRegistry::new(local_agent_id),
             connecting_locks: Arc::new(Mutex::new(HashMap::new())),
             dial_cancels: Arc::new(Mutex::new(HashMap::new())),
             inbound_tx,
@@ -211,7 +191,6 @@ impl ConnectionManager {
             cancel: config.cancel,
             response_handler: config.response_handler,
             inbound_read_timeout: config.inbound_read_timeout,
-            crypto_policy: config.crypto_policy,
             tasks: TaskTracker::new(),
             reconnect: ReconnectBook::default(),
             directory,
@@ -263,47 +242,24 @@ impl ConnectionManager {
             .context("failed to get local address")
     }
 
-    pub fn crypto_policy(&self) -> CryptoPolicy {
-        self.crypto_policy
-    }
-
-    fn local_id_for_peer(&self, peer: &AgentId) -> &AgentId {
-        if peer.is_pqc() {
-            &self.local_pq_agent_id
-        } else {
-            &self.local_agent_id
-        }
-    }
-
-    fn client_config_for_peer(&self, peer: &AgentId) -> Result<quinn::ClientConfig, SendError> {
-        if peer.is_pqc() {
-            return Ok(self.hybrid_client_config.clone());
-        }
-        self.legacy_client_config.clone().ok_or_else(|| {
-            SendError::pre_send(anyhow!(
-                "classical ed25519 peer {peer} rejected under crypto_policy=pqc_only"
-            ))
-        })
-    }
-
     // -----------------------------------------------------------------------
     // Revocation & shutdown
     // -----------------------------------------------------------------------
 
     /// Revoke a peer through the single sanctioned pairing: commit trust
     /// removal to `PeerDirectory` first, then tear down transport state.
-    pub async fn revoke_peer(&self, agent_id: &AgentId) -> Result<PeerIdentity, DirectoryError> {
+    pub async fn revoke_peer(&self, agent_id: &AgentId) -> Result<AgentId, DirectoryError> {
         let manager = self.clone();
         let agent_id = agent_id.clone();
         self.tasks
             .spawn(async move {
-                let identity = manager.directory.remove_peer(&agent_id).await?;
+                let removed = manager.directory.remove_peer(&agent_id).await?;
                 #[cfg(test)]
                 if manager.revocation_pause.armed.load(Ordering::Acquire) {
                     manager.revocation_pause.release.notified().await;
                 }
                 manager.close_peer(&agent_id, b"peer revoked").await;
-                Ok(identity)
+                Ok(removed)
             })
             .await
             .map_err(|err| {
@@ -457,7 +413,7 @@ impl ConnectionManager {
                 peer,
                 frame.envelope.id,
                 frame.bytes,
-                self.local_id_for_peer(peer),
+                &self.local_agent_id,
                 deadline,
             )
             .await
@@ -579,14 +535,12 @@ impl ConnectionManager {
         if let Some(existing) = self.registry.live_slot_with_id(&peer.agent_id).await {
             return Ok(existing);
         }
-        let client_config = self.client_config_for_peer(&peer.agent_id)?;
         let permit = self
             .connection_semaphore
             .clone()
             .try_acquire_owned()
             .map_err(|_| SendError::pre_send(anyhow!("connection limit reached")))?;
-        let connection =
-            handshake_outbound(&self.endpoint, client_config, peer, deadline, dial_cancel).await?;
+        let connection = handshake_outbound(&self.endpoint, peer, deadline, dial_cancel).await?;
         let gate = self.enrollment_epochs.admission_gate(
             self.directory.pinning_snapshot(),
             peer.agent_id.clone(),
@@ -729,7 +683,7 @@ impl ConnectionManager {
                 slot.peer.clone(),
                 manager.cancel.clone(),
                 ConnectionContext {
-                    local_agent_id: manager.local_id_for_peer(&slot.peer).clone(),
+                    local_agent_id: manager.local_agent_id.clone(),
                     inbound_tx: manager.inbound_tx.clone(),
                     response_handler: manager.response_handler.clone(),
                     inbound_read_timeout: manager.inbound_read_timeout,

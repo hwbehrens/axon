@@ -22,7 +22,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hegel::{TestCase, generators as gs, stateful};
 use tempfile::TempDir;
 
@@ -262,15 +261,14 @@ impl DoctorArtifactsMachine {
     /// path alongside artifact findings.
     #[rule]
     fn seed_valid_peer_store(&mut self, tc: TestCase) {
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = [0u8; axon::message::MLDSA65_PUBKEY_LEN];
         key_bytes[0] = tc.draw(gs::integers::<u8>());
-        let key = STANDARD.encode(key_bytes);
-        let agent_id = axon::message::AgentId::from_pubkey_base64(&key).expect("valid test key");
+        let agent_id =
+            axon::message::AgentId::from_mldsa65_pubkey(&key_bytes).expect("valid test key");
         let document = serde_json::json!({
             "version": 1,
             "peers": [{
                 "agent_id": agent_id.as_str(),
-                "pubkey": key,
                 "locators": [],
             }],
         });
